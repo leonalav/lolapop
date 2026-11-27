@@ -1,0 +1,159 @@
+"""
+Leak-Free Adaptive-Threshold Integrate-and-Fire (IF) Quantization for Linear Layers.
+
+Following SpikingBrain (arXiv:2509.05276) and SDLLM (arXiv:2604.16475), this module
+applies spike coding via integer folding to linear projections with:
+  - Per-token, per-layer detached V_th computation (FP32).
+  - Hard STE clipping mask over [-D*V_th, +D*V_th] where D=4.
+  - Integer spike encoding s_int in {-4, -3, ..., +4} (9 levels).
+  - Exact equivalence: W @ s_int * V_th == sum_t W @ s_t (ternary spikes across D timesteps).
+"""
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from typing import Optional, Tuple
+
+
+class AdaptiveIFLinear(nn.Module):
+    """
+    Linear layer with leak-free IF spike quantization on input activations.
+    
+    Forward pass:
+      1. Compute detached V_th = mean(|x|) / k per token and layer.
+      2. Quantize to integer: s_int = clip(round(x / V_th), -D, +D).
+      3. Reconstruct: x_hat = s_int * V_th.
+      4. Apply standard linear: y = (W @ x_hat) + b.
+    
+    Backward pass:
+      - STE: d(y)/d(x) uses hard box mask 1_{|x| <= D*V_th}.
+      - Gradients are zero outside the spike range (intentional sparsity).
+      - V_th is detached (no meta-learning of quantization grid).
+    """
+    
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        bias: bool = True,
+        d: int = 4,
+        k: float = 2.0,
+        v_th_min: float = 1e-6,
+    ):
+        """
+        Args:
+            in_features: Input dimension.
+            out_features: Output dimension.
+            bias: Whether to include bias term.
+            d: Clipping range; spike levels in {-d, ..., +d}.
+            k: Divisor for V_th; V_th = mean(|x|) / k.
+            v_th_min: Numerical floor for V_th to prevent division by zero.
+        """
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.d = d
+        self.k = k
+        self.v_th_min = v_th_min
+        
+        # Standard linear weight and bias (FP32 kept during training for stability).
+        self.weight = nn.Parameter(torch.randn(out_features, in_features) * 0.01)
+        if bias:
+            self.bias = nn.Parameter(torch.zeros(out_features))
+        else:
+            self.register_parameter("bias", None)
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            x: Input tensor of shape (..., in_features).
+        
+        Returns:
+            Output tensor of shape (..., out_features).
+        """
+        # Store original shape for reshaping at the end.
+        orig_shape = x.shape
+        x_flat = x.view(-1, x.shape[-1])  # (batch*seq, in_features)
+        
+        # Compute detached V_th per token, per layer (across feature dimension).
+        # Shape: (batch*seq, 1)
+        v_th = (x_flat.abs().mean(dim=-1, keepdim=True) / self.k).clamp(min=self.v_th_min)
+        v_th_detached = v_th.detach()
+        
+        # Integer quantization: s_int = clip(round(x / V_th), -D, +D).
+        x_normalized = x_flat / v_th_detached
+        s_int = torch.clamp(torch.round(x_normalized), -self.d, self.d)
+        
+        # Reconstruct via integer levels: x_hat = s_int * V_th.
+        x_hat = s_int * v_th_detached
+        
+        # Compute boolean mask for STE: in_range = (|x| <= D * V_th).
+        in_range = (x_flat.abs() <= self.d * v_th_detached).float()
+        
+        # Apply adaptive IF quantization via custom autograd function.
+        x_quantized = AdaptiveIFQuantizeFunction.apply(
+            x_flat, x_hat, in_range, v_th_detached
+        )
+        
+        # Standard linear transformation.
+        y = F.linear(x_quantized, self.weight, self.bias)
+        
+        # Reshape output to match input batch/seq dims.
+        output_shape = orig_shape[:-1] + (self.out_features,)
+        y = y.view(*output_shape)
+        
+        return y
+
+
+class AdaptiveIFQuantizeFunction(torch.autograd.Function):
+    """
+    Custom autograd function for IF quantization with hard STE mask.
+    
+    Forward: Pass through x_hat (quantized reconstruction).
+    Backward: Use hard mask 1_{|x| <= D*V_th} as gradient multiplier.
+    """
+    
+    @staticmethod
+    def forward(ctx, x, x_hat, in_range, v_th_detached):
+        """
+        Args:
+            x: Original input (batch*seq, in_features).
+            x_hat: Quantized reconstruction (batch*seq, in_features).
+            in_range: Boolean mask (batch*seq, in_features) of values in clamping range.
+            v_th_detached: Threshold (batch*seq, 1).
+        
+        Returns:
+            x_hat (quantized).
+        """
+        ctx.save_for_backward(x, in_range)
+        return x_hat
+    
+    @staticmethod
+    def backward(ctx, grad_output):
+        """
+        STE backward: apply hard box mask to gradients.
+        
+        d(loss)/d(x) = d(loss)/d(x_hat) * 1_{|x| <= D*V_th}.
+        """
+        x, in_range = ctx.saved_tensors
+        
+        # Mask gradients: only backprop through values inside the spike range.
+        grad_input = grad_output * in_range
+        
+        return grad_input, None, None, None
+
+
+def create_if_linear_layer(
+    in_features: int,
+    out_features: int,
+    bias: bool = True,
+) -> AdaptiveIFLinear:
+    """Factory function to create an IF-quantized linear layer."""
+    return AdaptiveIFLinear(
+        in_features=in_features,
+        out_features=out_features,
+        bias=bias,
+        d=4,  # Locked: [-4, +4] spike levels.
+        k=2.0,  # Locked: V_th = mean(|x|) / 2.
+        v_th_min=1e-6,
+    )
