@@ -154,6 +154,6 @@ def create_if_linear_layer(
         out_features=out_features,
         bias=bias,
         d=4,  # Locked: [-4, +4] spike levels.
-        k=2.0,  # Locked: V_th = mean(|x|) / 2.
+        k=0.5,  # V_th = mean(|x|) / 0.5 = 2 * mean(|x|) — more lenient quantization for training.
         v_th_min=1e-6,
     )
