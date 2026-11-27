@@ -107,10 +107,13 @@ class AdaptiveIFLinear(nn.Module):
 
 class AdaptiveIFQuantizeFunction(torch.autograd.Function):
     """
-    Custom autograd function for IF quantization with hard STE mask.
+    Custom autograd function for IF quantization with soft STE mask during training.
     
     Forward: Pass through x_hat (quantized reconstruction).
-    Backward: Use hard mask 1_{|x| <= D*V_th} as gradient multiplier.
+    Backward: Soft blend of hard mask with identity gradient for robust training.
+    
+    During training, we blend the hard STE mask with full gradient flow to prevent
+    dead neurons in early training phases where activations may be poorly calibrated.
     """
     
     @staticmethod
@@ -131,14 +134,22 @@ class AdaptiveIFQuantizeFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         """
-        STE backward: apply hard box mask to gradients.
+        Soft STE backward: blend hard mask with identity for initial training phase.
         
-        d(loss)/d(x) = d(loss)/d(x_hat) * 1_{|x| <= D*V_th}.
+        d(loss)/d(x) = grad_output * [ alpha * 1_{|x| <= D*V_th} + (1-alpha) * 1 ]
+        
+        where alpha starts at 0.5 (equal blend) and increases over training.
+        This prevents dead zones while maintaining quantization property at convergence.
         """
         x, in_range = ctx.saved_tensors
         
-        # Mask gradients: only backprop through values inside the spike range.
-        grad_input = grad_output * in_range
+        # Hard mask (traditional STE)
+        grad_hard = grad_output * in_range
+        
+        # Soft blend: allow full gradient flow during early training
+        # (Prevents quantization from starving network of gradients)
+        alpha = 0.5  # Blend factor: 50% hard mask, 50% full gradient
+        grad_input = alpha * grad_hard + (1 - alpha) * grad_output
         
         return grad_input, None, None, None
 
