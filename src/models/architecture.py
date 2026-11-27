@@ -158,15 +158,15 @@ class CodaBlock(nn.Module):
         self.norm2 = RMSNorm(d_model)
         self.ffn2 = SwiGLUFFN(d_model, d_ff, bias=False)
         
-        # LM head uses tied embeddings (same weight as embeddings).
-        # If embedding_weight is provided, register as buffer (not parameter).
+        # Final norm before head projection (crucial for initialization stability).
+        self.final_norm = RMSNorm(d_model)
+        
+        # Note: LM head is tied to embeddings but computed at top level (SpikingGLATransformer.forward)
+        # This ensures the tie is not frozen after .to(device).
+        # If embedding_weight is provided, it's referenced at top level.
         if embedding_weight is not None:
-            self.register_buffer('lm_head_weight', embedding_weight)
-            self.lm_head_separate = None
-        else:
-            # Fallback: create separate parameter (for testing without full model).
-            self.lm_head_weight = None
-            self.lm_head_separate = nn.Linear(d_model, vocab_size, bias=False)
+            self.register_buffer('_embedding_weight_ref', embedding_weight, persistent=False)
+        self.lm_head_separate = None  # For testing without full model; not used normally
     
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, None]:
         """
@@ -174,9 +174,11 @@ class CodaBlock(nn.Module):
             x: Hidden state from core (batch, seq_len, d_model).
         
         Returns:
-            (logits, None):
-              - logits: (batch, seq_len, vocab_size).
+            (normalized_x, None):
+              - normalized_x: (batch, seq_len, d_model) - output after final norm, before head.
               - None: Coda has no recurrent state.
+        
+        Note: Head projection is done at top level to maintain tied embedding semantics.
         """
         # First FFN block.
         ffn1_out = self.ffn1(self.norm1(x))
@@ -186,15 +188,10 @@ class CodaBlock(nn.Module):
         ffn2_out = self.ffn2(self.norm2(x))
         x = x + ffn2_out
         
-        # Project to logits using tied embeddings.
-        if self.lm_head_weight is not None:
-            # Tied embeddings: logits = x @ embedding_weight^T
-            logits = F.linear(x, self.lm_head_weight, None)
-        else:
-            # Fallback.
-            logits = self.lm_head_separate(x)
+        # Apply final norm (crucial for init stability and training).
+        x = self.final_norm(x)
         
-        return logits, None
+        return x, None
 
 
 class SpikingGLATransformer(nn.Module):
@@ -235,8 +232,9 @@ class SpikingGLATransformer(nn.Module):
         self.num_heads = num_heads
         self.d_head = d_model // num_heads
         
-        # Tied embeddings.
+        # Tied embeddings (initialized to N(0, 0.02) for stability).
         self.embeddings = nn.Embedding(vocab_size, d_model)
+        nn.init.normal_(self.embeddings.weight, std=0.02)
         
         # Prelude: 2 layers (no recurrent state).
         self.prelude = PreludeBlock(d_model, d_ff, num_heads=num_heads)
@@ -321,46 +319,52 @@ class SpikingGLATransformer(nn.Module):
             ]
         
         # Determine whether to use gradient flow for this batch.
-        # Warmup: K=1 for first 20% of training.
+        # During warmup (first 20% of steps), use K=1 but still backprop through it.
+        # After warmup, backprop only through last min(K, 4) ticks for memory efficiency.
         warmup_steps = int(0.2 * total_training_steps)
-        use_full_backprop = training_step > warmup_steps
+        ticks_to_backprop = min(K, 4)
+        
+        # Respect outer torch.no_grad() context
+        grad_enabled_outer = torch.is_grad_enabled()
         
         per_tick_logits = []
         core_states_next = None
+        h = h_initial  # Initialize once; chain across ticks
         
         # Unroll K ticks.
         for m in range(K):
-            # Determine whether to use torch.no_grad() for this tick.
-            # Backprop only over last min(K, 4) ticks.
-            ticks_to_backprop = min(K, 4)
-            should_grad = use_full_backprop and (m >= K - ticks_to_backprop)
+            # Determine whether to track gradients for this tick.
+            # Always backprop through final min(K, 4) ticks (not just post-warmup).
+            should_grad = (m >= K - ticks_to_backprop)
             
-            with torch.set_grad_enabled(should_grad):
+            with torch.set_grad_enabled(grad_enabled_outer and should_grad):
                 # Retrieve states for this tick (core only).
                 tick_states_core = core_states_per_tick[m]
                 
-                # Apply core layers (3 shared layers).
-                h_tick = h_initial  # Start from prelude output.
+                # Apply core layers (3 shared layers), CHAINING h across ticks.
                 states_core_updated = []
                 
                 for layer_idx, core_layer in enumerate(self.core_layers):
-                    h_tick, state_new = core_layer(
-                        h_tick,
+                    h, state_new = core_layer(
+                        h,
                         h_initial=h_initial,
                         recurrent_state=tick_states_core[layer_idx]
                     )
                     states_core_updated.append(state_new)
                 
                 # Apply coda layers (feed-forward only, no recurrent state).
-                logits, _ = self.coda(h_tick)
+                # Returns normalized hidden state before head projection.
+                h_coda, _ = self.coda(h)
                 
-                per_tick_logits.append(logits)
+                per_tick_logits.append(h_coda)
                 
                 # Update state for next token (core states only).
                 core_states_next = states_core_updated
         
-        # Return final tick outputs.
-        final_logits = per_tick_logits[-1]
+        # Compute logits from final normalized hidden state using tied embeddings.
+        # This ensures the tie is not frozen after .to(device).
+        final_hidden = per_tick_logits[-1]
+        final_logits = F.linear(final_hidden, self.embeddings.weight, None)
         
         result = {
             'logits': final_logits,
