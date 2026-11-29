@@ -196,7 +196,7 @@ class CodaBlock(nn.Module):
 
 class SpikingGLATransformer(nn.Module):
     """
-    Complete Prelude–Core–Coda recurrent architecture (48.3M parameters).
+    Complete Prelude–Core–Coda recurrent architecture (46,144,000 default parameters).
     
     Configuration:
       - vocab_size = 50,304 (tied embeddings).
@@ -275,6 +275,7 @@ class SpikingGLATransformer(nn.Module):
         core_states_per_tick: Optional[List[List[torch.Tensor]]] = None,
         training_step: int = 0,
         total_training_steps: int = 1000,
+        return_hidden: bool = False,
     ) -> Dict:
         """
         Forward pass with per-tick recurrent depth.
@@ -354,9 +355,9 @@ class SpikingGLATransformer(nn.Module):
                 
                 # Apply coda layers (feed-forward only, no recurrent state).
                 # Returns normalized hidden state before head projection.
-                h_coda, _ = self.coda(h)
-                
-                per_tick_logits.append(h_coda)
+                if not return_hidden or m == K - 1:
+                    h_coda, _ = self.coda(h)
+                    per_tick_logits.append(h_coda)
                 
                 # Update state for next token (core states only).
                 core_states_next = states_core_updated
@@ -364,6 +365,10 @@ class SpikingGLATransformer(nn.Module):
         # Compute logits from final normalized hidden state using tied embeddings.
         # This ensures the tie is not frozen after .to(device).
         final_hidden = per_tick_logits[-1]
+        if return_hidden:
+            # The trainer tiles its tied vocabulary loss and checkpoints each
+            # head tile instead of retaining a B*T*V activation for backward.
+            return {'hidden': final_hidden, 'core_states': core_states_next, 'active_tick': K - 1}
         final_logits = F.linear(final_hidden, self.embeddings.weight, None)
         
         result = {
@@ -374,6 +379,10 @@ class SpikingGLATransformer(nn.Module):
         }
         
         return result
+
+    def lm_head(self, hidden: torch.Tensor) -> torch.Tensor:
+        """Tied vocabulary projection for bounded training/validation loss tiles."""
+        return F.linear(hidden, self.embeddings.weight, None)
     
     @torch.no_grad()
     def generate(
@@ -381,74 +390,38 @@ class SpikingGLATransformer(nn.Module):
         prompt_ids: torch.Tensor,
         max_new_tokens: int = 100,
         K_max: int = 4,
-        kl_halt_threshold: float = 0.1,
+        kl_halt_threshold: Optional[float] = None,
         temperature: float = 1.0,
         top_k: int = 0,
+        top_p: float = 1.0,
+        repetition_penalty: float = 1.0,
+        eos_token_id: Optional[int] = None,
     ) -> torch.Tensor:
         """
-        Autoregressive generation with per-token recurrent depth and KL-based early halt.
+        CPU generation with persistent prelude and per-tick core states.
         
         Args:
             prompt_ids: (batch, prompt_len).
             max_new_tokens: Maximum tokens to generate.
             K_max: Maximum ticks per token.
-            kl_halt_threshold: KL divergence threshold for early halt.
+            kl_halt_threshold: Explicitly enable KL halting; disabled by default.
             temperature: Sampling temperature.
             top_k: Top-k sampling (0 = no filtering).
         
         Returns:
             (batch, prompt_len + max_new_tokens) token IDs.
         """
-        self.eval()
-        device = prompt_ids.device
-        generated = prompt_ids.clone()
-        core_states = None
-        
-        for step in range(max_new_tokens):
-            # Get current token (last token in sequence).
-            current_ids = generated[:, -1:]  # (batch, 1)
-            
-            # Run forward pass with up to K_max ticks.
-            result = self.forward(
-                current_ids,
-                K=K_max,
-                core_states_per_tick=None,  # Always start fresh per token.
-                training_step=0,
-            )
-            
-            logits = result['logits'][:, -1, :]  # (batch, vocab_size)
-            per_tick_logits = result['per_tick_logits']
-            
-            # Early halt via KL divergence.
-            active_tick = K_max - 1
-            if len(per_tick_logits) > 1:
-                for m in range(1, len(per_tick_logits)):
-                    logits_prev = per_tick_logits[m - 1][:, -1, :]
-                    logits_curr = per_tick_logits[m][:, -1, :]
-                    
-                    p_prev = F.softmax(logits_prev / temperature, dim=-1)
-                    p_curr = F.softmax(logits_curr / temperature, dim=-1)
-                    
-                    kl_div = F.kl_div(
-                        p_curr.log(), p_prev, reduction='batchmean'
-                    )
-                    
-                    if kl_div < kl_halt_threshold:
-                        active_tick = m - 1
-                        break
-            
-            # Sample next token.
-            logits = logits / temperature
-            
-            if top_k > 0:
-                # Top-k filtering.
-                top_k_logits, top_k_indices = torch.topk(logits, top_k, dim=-1)
-                logits_filtered = torch.full_like(logits, float('-inf'))
-                logits_filtered.scatter_(-1, top_k_indices, top_k_logits)
-                logits = logits_filtered
-            
-            probs = F.softmax(logits, dim=-1)
-            next_token = torch.multinomial(probs, num_samples=1)
-            generated = torch.cat([generated, next_token], dim=1)
-        
-        return generated
+        if __package__ and '.' in __package__:
+            from ..inference.engine import InferenceEngine
+        else:
+            from inference.engine import InferenceEngine
+        engine = InferenceEngine(
+            self, K=K_max,
+            halt='kl' if kl_halt_threshold is not None else 'none',
+            halt_threshold=kl_halt_threshold if kl_halt_threshold is not None else .01,
+        )
+        return engine.generate(
+            prompt_ids, max_new_tokens=max_new_tokens, temperature=temperature,
+            top_k=top_k, top_p=top_p, repetition_penalty=repetition_penalty,
+            eos_token_id=eos_token_id,
+        )

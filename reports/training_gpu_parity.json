@@ -1,0 +1,12 @@
+{
+  "environment": {
+    "torch": "2.10.0+cpu",
+    "cuda": null,
+    "cuda_available": false,
+    "fla-core": null,
+    "triton": null
+  },
+  "passed": false,
+  "status": "unavailable",
+  "reason": "CUDA is unavailable; GPU/CPU CE was not measured"
+}

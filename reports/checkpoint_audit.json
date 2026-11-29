@@ -1,0 +1,1398 @@
+{
+  "torch": "2.10.0+cpu",
+  "threads": 1,
+  "device": "cpu",
+  "sources": [
+    {
+      "split": "train",
+      "url": "https://datasets-server.huggingface.co/rows?dataset=roneneldan%2FTinyStories&config=default&split=train&offset=0&length=8",
+      "path": "A:\\lolapop\\data\\checkpoint_audit\\train_8.jsonl",
+      "sha256": "9fe592e6a537cc86658b4a77c78e4fdab5a569effe03eb3d10b90a4cff8eef87"
+    },
+    {
+      "split": "validation",
+      "url": "https://datasets-server.huggingface.co/rows?dataset=roneneldan%2FTinyStories&config=default&split=validation&offset=0&length=8",
+      "path": "A:\\lolapop\\data\\checkpoint_audit\\validation_8.jsonl",
+      "sha256": "424550986699edc357c431d25e5cc9a56d586f3d0d21b76c774338c0a413f160"
+    }
+  ],
+  "cpu_projection": "per-row fp32 bmm",
+  "kl_signal_dtype": "float64",
+  "stories_per_split": 8,
+  "max_tokens_per_story": 128,
+  "provenance": "Train records are candidates from the notebook first-1000 path; actual training data not saved.",
+  "overlap": {
+    "train_unique": 8,
+    "heldout_unique": 8,
+    "exact_token_overlap": 0,
+    "limitation": "Exact matching of supplied, possibly truncated records only; not a complete contamination audit."
+  },
+  "checkpoints": [
+    {
+      "model": {
+        "path": "A:\\lolapop\\src\\models\\lolapop_checkpoints\\model_700.pt",
+        "vocab_size": 50304,
+        "d_model": 512,
+        "d_ff": 1408,
+        "num_heads": 8,
+        "if_k": 0.5,
+        "parameters": 46144000,
+        "cpu_projection": "per-row fp32 bmm before IF quantization",
+        "bare_weights": true,
+        "config_source": "shapes + current source defaults"
+      },
+      "train_candidate_next": {
+        "objective": "next",
+        "K": 4,
+        "halt": "none",
+        "halt_threshold": null,
+        "real": {
+          "tokens": 1016,
+          "cross_entropy": 1.1147282751617384,
+          "perplexity": 3.0487396483337306
+        },
+        "padding": {
+          "tokens": 0,
+          "cross_entropy": null,
+          "perplexity": null
+        },
+        "all": {
+          "tokens": 1016,
+          "cross_entropy": 1.1147282751617384,
+          "perplexity": 3.0487396483337306
+        },
+        "example_cross_entropies": [
+          1.038482764139533,
+          1.1733976766544094,
+          0.9875566524003269,
+          1.4504116433269278,
+          1.4122476545134999,
+          0.8155344562897436,
+          1.004234319949233,
+          1.035961034020233
+        ],
+        "mean_ticks": 4.0,
+        "work_tokens": 1016,
+        "work_metrics_include_padding": true,
+        "elapsed_seconds": 9.915249399999084,
+        "tokens_per_second": 102.46842605896468,
+        "state_bytes": 1835016
+      },
+      "heldout_next": {
+        "objective": "next",
+        "K": 4,
+        "halt": "none",
+        "halt_threshold": null,
+        "real": {
+          "tokens": 970,
+          "cross_entropy": 3.400786628608022,
+          "perplexity": 29.987679938800603
+        },
+        "padding": {
+          "tokens": 0,
+          "cross_entropy": null,
+          "perplexity": null
+        },
+        "all": {
+          "tokens": 970,
+          "cross_entropy": 3.400786628608022,
+          "perplexity": 29.987679938800603
+        },
+        "example_cross_entropies": [
+          4.357904854344124,
+          4.761888378786517,
+          3.0030486888053285,
+          3.3292571279851857,
+          3.440311444553869,
+          2.697983456145345,
+          3.0831919973281874,
+          2.8793798240956274
+        ],
+        "mean_ticks": 4.0,
+        "work_tokens": 970,
+        "work_metrics_include_padding": true,
+        "elapsed_seconds": 9.71985400000085,
+        "tokens_per_second": 99.79573767259417,
+        "state_bytes": 1835016
+      },
+      "heldout_identity": {
+        "objective": "identity",
+        "K": 4,
+        "halt": "none",
+        "halt_threshold": null,
+        "real": {
+          "tokens": 978,
+          "cross_entropy": 10.72001565192761,
+          "perplexity": 45252.61112701306
+        },
+        "padding": {
+          "tokens": 0,
+          "cross_entropy": null,
+          "perplexity": null
+        },
+        "all": {
+          "tokens": 978,
+          "cross_entropy": 10.72001565192761,
+          "perplexity": 45252.61112701306
+        },
+        "example_cross_entropies": [
+          11.060049719279405,
+          10.992184649214323,
+          10.45643838416072,
+          10.907967767990158,
+          10.634519205271772,
+          10.72579641003631,
+          10.795600864092307,
+          10.30976795833044
+        ],
+        "mean_ticks": 4.0,
+        "work_tokens": 978,
+        "work_metrics_include_padding": true,
+        "elapsed_seconds": 10.18923739999991,
+        "tokens_per_second": 95.983630727851,
+        "state_bytes": 1835016
+      },
+      "heldout_K1": {
+        "objective": "next",
+        "K": 1,
+        "halt": "none",
+        "halt_threshold": null,
+        "real": {
+          "tokens": 970,
+          "cross_entropy": 3.258659500075737,
+          "perplexity": 26.01464113422545
+        },
+        "padding": {
+          "tokens": 0,
+          "cross_entropy": null,
+          "perplexity": null
+        },
+        "all": {
+          "tokens": 970,
+          "cross_entropy": 3.258659500075737,
+          "perplexity": 26.01464113422545
+        },
+        "example_cross_entropies": [
+          4.14876656087811,
+          4.368751822495979,
+          2.9990738862868778,
+          3.1655493438130202,
+          3.318448874489844,
+          2.568566746597259,
+          3.009827485657297,
+          2.812692263040336
+        ],
+        "mean_ticks": 1.0,
+        "work_tokens": 970,
+        "work_metrics_include_padding": true,
+        "elapsed_seconds": 4.9790587999996205,
+        "tokens_per_second": 194.8159358953692,
+        "state_bytes": 655368
+      }
+    },
+    {
+      "model": {
+        "path": "A:\\lolapop\\src\\models\\lolapop_checkpoints\\model_750.pt",
+        "vocab_size": 50304,
+        "d_model": 512,
+        "d_ff": 1408,
+        "num_heads": 8,
+        "if_k": 0.5,
+        "parameters": 46144000,
+        "cpu_projection": "per-row fp32 bmm before IF quantization",
+        "bare_weights": true,
+        "config_source": "shapes + current source defaults"
+      },
+      "train_candidate_next": {
+        "objective": "next",
+        "K": 4,
+        "halt": "none",
+        "halt_threshold": null,
+        "real": {
+          "tokens": 1016,
+          "cross_entropy": 0.8558859242099189,
+          "perplexity": 2.3534584430896466
+        },
+        "padding": {
+          "tokens": 0,
+          "cross_entropy": null,
+          "perplexity": null
+        },
+        "all": {
+          "tokens": 1016,
+          "cross_entropy": 0.8558859242099189,
+          "perplexity": 2.3534584430896466
+        },
+        "example_cross_entropies": [
+          0.9505256626289338,
+          1.240395865054099,
+          0.9348984454574217,
+          0.7603564291322095,
+          0.6192840994521334,
+          0.9392466847214199,
+          0.7953288755647739,
+          0.6070513316683607
+        ],
+        "mean_ticks": 4.0,
+        "work_tokens": 1016,
+        "work_metrics_include_padding": true,
+        "elapsed_seconds": 9.938930399999663,
+        "tokens_per_second": 102.22427958646682,
+        "state_bytes": 1835016
+      },
+      "heldout_next": {
+        "objective": "next",
+        "K": 4,
+        "halt": "none",
+        "halt_threshold": null,
+        "real": {
+          "tokens": 970,
+          "cross_entropy": 3.517567326280308,
+          "perplexity": 33.70234185803679
+        },
+        "padding": {
+          "tokens": 0,
+          "cross_entropy": null,
+          "perplexity": null
+        },
+        "all": {
+          "tokens": 970,
+          "cross_entropy": 3.517567326280308,
+          "perplexity": 33.70234185803679
+        },
+        "example_cross_entropies": [
+          4.482186838395115,
+          4.822640110016365,
+          3.166323507173715,
+          3.569962573536318,
+          3.5651551653673654,
+          2.8109751141895485,
+          3.114615089661308,
+          2.9580699564482535
+        ],
+        "mean_ticks": 4.0,
+        "work_tokens": 970,
+        "work_metrics_include_padding": true,
+        "elapsed_seconds": 9.90130069999941,
+        "tokens_per_second": 97.96692670893813,
+        "state_bytes": 1835016
+      },
+      "heldout_identity": {
+        "objective": "identity",
+        "K": 4,
+        "halt": "none",
+        "halt_threshold": null,
+        "real": {
+          "tokens": 978,
+          "cross_entropy": 11.00434724451602,
+          "perplexity": 60134.9958369325
+        },
+        "padding": {
+          "tokens": 0,
+          "cross_entropy": null,
+          "perplexity": null
+        },
+        "all": {
+          "tokens": 978,
+          "cross_entropy": 11.00434724451602,
+          "perplexity": 60134.9958369325
+        },
+        "example_cross_entropies": [
+          11.367932957665223,
+          10.908275734946073,
+          10.98862888028816,
+          11.419816398484272,
+          10.632807254263753,
+          11.188317145918063,
+          10.965408158567698,
+          10.694255041657925
+        ],
+        "mean_ticks": 4.0,
+        "work_tokens": 978,
+        "work_metrics_include_padding": true,
+        "elapsed_seconds": 16.547586700000465,
+        "tokens_per_second": 59.10227380769502,
+        "state_bytes": 1835016
+      },
+      "heldout_K1": {
+        "objective": "next",
+        "K": 1,
+        "halt": "none",
+        "halt_threshold": null,
+        "real": {
+          "tokens": 970,
+          "cross_entropy": 3.4083966224568623,
+          "perplexity": 30.21675652887387
+        },
+        "padding": {
+          "tokens": 0,
+          "cross_entropy": null,
+          "perplexity": null
+        },
+        "all": {
+          "tokens": 970,
+          "cross_entropy": 3.4083966224568623,
+          "perplexity": 30.21675652887387
+        },
+        "example_cross_entropies": [
+          4.337190711148898,
+          4.522025146643543,
+          3.1070025395904484,
+          3.45625044548367,
+          3.5605953948482445,
+          2.7486370404926497,
+          2.9191393895513804,
+          2.9527459188238865
+        ],
+        "mean_ticks": 1.0,
+        "work_tokens": 970,
+        "work_metrics_include_padding": true,
+        "elapsed_seconds": 9.295399200000247,
+        "tokens_per_second": 104.35269955915118,
+        "state_bytes": 655368
+      }
+    },
+    {
+      "model": {
+        "path": "A:\\lolapop\\src\\models\\lolapop_checkpoints\\model_800.pt",
+        "vocab_size": 50304,
+        "d_model": 512,
+        "d_ff": 1408,
+        "num_heads": 8,
+        "if_k": 0.5,
+        "parameters": 46144000,
+        "cpu_projection": "per-row fp32 bmm before IF quantization",
+        "bare_weights": true,
+        "config_source": "shapes + current source defaults"
+      },
+      "train_candidate_next": {
+        "objective": "next",
+        "K": 4,
+        "halt": "none",
+        "halt_threshold": null,
+        "real": {
+          "tokens": 1016,
+          "cross_entropy": 0.7145271936334447,
+          "perplexity": 2.043220406229487
+        },
+        "padding": {
+          "tokens": 0,
+          "cross_entropy": null,
+          "perplexity": null
+        },
+        "all": {
+          "tokens": 1016,
+          "cross_entropy": 0.7145271936334447,
+          "perplexity": 2.043220406229487
+        },
+        "example_cross_entropies": [
+          0.8187035063937522,
+          0.792281007839002,
+          0.5659586002879022,
+          0.710396600537246,
+          0.753927924098744,
+          0.5505467354371323,
+          0.8122650209173109,
+          0.7121381535564685
+        ],
+        "mean_ticks": 4.0,
+        "work_tokens": 1016,
+        "work_metrics_include_padding": true,
+        "elapsed_seconds": 15.3182211000003,
+        "tokens_per_second": 66.32623940909039,
+        "state_bytes": 1835016
+      },
+      "heldout_next": {
+        "objective": "next",
+        "K": 4,
+        "halt": "none",
+        "halt_threshold": null,
+        "real": {
+          "tokens": 970,
+          "cross_entropy": 3.6231382972380275,
+          "perplexity": 37.45492826768277
+        },
+        "padding": {
+          "tokens": 0,
+          "cross_entropy": null,
+          "perplexity": null
+        },
+        "all": {
+          "tokens": 970,
+          "cross_entropy": 3.6231382972380275,
+          "perplexity": 37.45492826768277
+        },
+        "example_cross_entropies": [
+          4.6027161499021325,
+          4.95256158608098,
+          3.391604694749795,
+          3.567252086317139,
+          3.66538923947983,
+          3.0431776418706757,
+          3.190411081699394,
+          2.9268016239660737
+        ],
+        "mean_ticks": 4.0,
+        "work_tokens": 970,
+        "work_metrics_include_padding": true,
+        "elapsed_seconds": 13.633535799999663,
+        "tokens_per_second": 71.14808764429429,
+        "state_bytes": 1835016
+      },
+      "heldout_identity": {
+        "objective": "identity",
+        "K": 4,
+        "halt": "none",
+        "halt_threshold": null,
+        "real": {
+          "tokens": 978,
+          "cross_entropy": 11.334489977566195,
+          "perplexity": 83657.80249566816
+        },
+        "padding": {
+          "tokens": 0,
+          "cross_entropy": null,
+          "perplexity": null
+        },
+        "all": {
+          "tokens": 978,
+          "cross_entropy": 11.334489977566195,
+          "perplexity": 83657.80249566816
+        },
+        "example_cross_entropies": [
+          11.935108927328413,
+          11.28493878224981,
+          11.277593540027738,
+          11.619349580832022,
+          11.114576926505833,
+          11.106917516763133,
+          11.387585614410682,
+          11.165696367482724
+        ],
+        "mean_ticks": 4.0,
+        "work_tokens": 978,
+        "work_metrics_include_padding": true,
+        "elapsed_seconds": 14.444453000000067,
+        "tokens_per_second": 67.70765220392876,
+        "state_bytes": 1835016
+      },
+      "heldout_K1": {
+        "objective": "next",
+        "K": 1,
+        "halt": "none",
+        "halt_threshold": null,
+        "real": {
+          "tokens": 970,
+          "cross_entropy": 3.467334948245288,
+          "perplexity": 32.05121038721434
+        },
+        "padding": {
+          "tokens": 0,
+          "cross_entropy": null,
+          "perplexity": null
+        },
+        "all": {
+          "tokens": 970,
+          "cross_entropy": 3.467334948245288,
+          "perplexity": 32.05121038721434
+        },
+        "example_cross_entropies": [
+          4.3975235925840765,
+          4.527325920318804,
+          3.2465341648391237,
+          3.4434204486283058,
+          3.701393684742864,
+          2.7845285494076673,
+          3.1179341140228845,
+          2.8569378329901114
+        ],
+        "mean_ticks": 1.0,
+        "work_tokens": 970,
+        "work_metrics_include_padding": true,
+        "elapsed_seconds": 6.520256899999367,
+        "tokens_per_second": 148.76714443568844,
+        "state_bytes": 655368
+      }
+    },
+    {
+      "model": {
+        "path": "A:\\lolapop\\src\\models\\lolapop_checkpoints\\model_850.pt",
+        "vocab_size": 50304,
+        "d_model": 512,
+        "d_ff": 1408,
+        "num_heads": 8,
+        "if_k": 0.5,
+        "parameters": 46144000,
+        "cpu_projection": "per-row fp32 bmm before IF quantization",
+        "bare_weights": true,
+        "config_source": "shapes + current source defaults"
+      },
+      "train_candidate_next": {
+        "objective": "next",
+        "K": 4,
+        "halt": "none",
+        "halt_threshold": null,
+        "real": {
+          "tokens": 1016,
+          "cross_entropy": 0.5200364326766413,
+          "perplexity": 1.6820889315846743
+        },
+        "padding": {
+          "tokens": 0,
+          "cross_entropy": null,
+          "perplexity": null
+        },
+        "all": {
+          "tokens": 1016,
+          "cross_entropy": 0.5200364326766413,
+          "perplexity": 1.6820889315846743
+        },
+        "example_cross_entropies": [
+          0.7215228435246198,
+          0.4881890604999393,
+          0.48121191707841215,
+          0.4063339428875346,
+          0.49482446873659547,
+          0.4339705120306806,
+          0.6575114755411394,
+          0.4767272411142091
+        ],
+        "mean_ticks": 4.0,
+        "work_tokens": 1016,
+        "work_metrics_include_padding": true,
+        "elapsed_seconds": 16.250746800000343,
+        "tokens_per_second": 62.52020368688401,
+        "state_bytes": 1835016
+      },
+      "heldout_next": {
+        "objective": "next",
+        "K": 4,
+        "halt": "none",
+        "halt_threshold": null,
+        "real": {
+          "tokens": 970,
+          "cross_entropy": 3.7157249945080713,
+          "perplexity": 41.0883651276927
+        },
+        "padding": {
+          "tokens": 0,
+          "cross_entropy": null,
+          "perplexity": null
+        },
+        "all": {
+          "tokens": 970,
+          "cross_entropy": 3.7157249945080713,
+          "perplexity": 41.0883651276927
+        },
+        "example_cross_entropies": [
+          4.541874114717723,
+          5.026910735876987,
+          3.4704587363597192,
+          3.6968829392044285,
+          3.7365695086102035,
+          2.9758089220329595,
+          3.5080119261562692,
+          3.068518187512926
+        ],
+        "mean_ticks": 4.0,
+        "work_tokens": 970,
+        "work_metrics_include_padding": true,
+        "elapsed_seconds": 13.258826999999656,
+        "tokens_per_second": 73.15880959907126,
+        "state_bytes": 1835016
+      },
+      "heldout_identity": {
+        "objective": "identity",
+        "K": 4,
+        "halt": "none",
+        "halt_threshold": null,
+        "real": {
+          "tokens": 978,
+          "cross_entropy": 11.773523767414753,
+          "perplexity": 129770.62752816205
+        },
+        "padding": {
+          "tokens": 0,
+          "cross_entropy": null,
+          "perplexity": null
+        },
+        "all": {
+          "tokens": 978,
+          "cross_entropy": 11.773523767414753,
+          "perplexity": 129770.62752816205
+        },
+        "example_cross_entropies": [
+          12.552908585338693,
+          11.592959114317637,
+          11.838844710873673,
+          12.42134740075744,
+          11.60801190346956,
+          11.575103173966454,
+          11.527854555496106,
+          11.35125211403988
+        ],
+        "mean_ticks": 4.0,
+        "work_tokens": 978,
+        "work_metrics_include_padding": true,
+        "elapsed_seconds": 12.929928499999733,
+        "tokens_per_second": 75.63846930785581,
+        "state_bytes": 1835016
+      },
+      "heldout_K1": {
+        "objective": "next",
+        "K": 1,
+        "halt": "none",
+        "halt_threshold": null,
+        "real": {
+          "tokens": 970,
+          "cross_entropy": 3.557720423617731,
+          "perplexity": 35.08313124420957
+        },
+        "padding": {
+          "tokens": 0,
+          "cross_entropy": null,
+          "perplexity": null
+        },
+        "all": {
+          "tokens": 970,
+          "cross_entropy": 3.557720423617731,
+          "perplexity": 35.08313124420957
+        },
+        "example_cross_entropies": [
+          4.599968020337487,
+          4.6089866696361925,
+          3.391322989766596,
+          3.492193612993757,
+          3.7862960051862737,
+          2.705088563961908,
+          3.3245011196250838,
+          2.9309134109708386
+        ],
+        "mean_ticks": 1.0,
+        "work_tokens": 970,
+        "work_metrics_include_padding": true,
+        "elapsed_seconds": 6.128308399998787,
+        "tokens_per_second": 158.28185148126553,
+        "state_bytes": 655368
+      }
+    },
+    {
+      "model": {
+        "path": "A:\\lolapop\\src\\models\\lolapop_checkpoints\\model_900.pt",
+        "vocab_size": 50304,
+        "d_model": 512,
+        "d_ff": 1408,
+        "num_heads": 8,
+        "if_k": 0.5,
+        "parameters": 46144000,
+        "cpu_projection": "per-row fp32 bmm before IF quantization",
+        "bare_weights": true,
+        "config_source": "shapes + current source defaults"
+      },
+      "train_candidate_next": {
+        "objective": "next",
+        "K": 4,
+        "halt": "none",
+        "halt_threshold": null,
+        "real": {
+          "tokens": 1016,
+          "cross_entropy": 0.4117158712411894,
+          "perplexity": 1.5094055098823962
+        },
+        "padding": {
+          "tokens": 0,
+          "cross_entropy": null,
+          "perplexity": null
+        },
+        "all": {
+          "tokens": 1016,
+          "cross_entropy": 0.4117158712411894,
+          "perplexity": 1.5094055098823962
+        },
+        "example_cross_entropies": [
+          0.4762651165604431,
+          0.2377095440439064,
+          0.5915902732332594,
+          0.3709141449839166,
+          0.44159194110440914,
+          0.3622518376322137,
+          0.5113857002421484,
+          0.30201841212921837
+        ],
+        "mean_ticks": 4.0,
+        "work_tokens": 1016,
+        "work_metrics_include_padding": true,
+        "elapsed_seconds": 13.156785799999852,
+        "tokens_per_second": 77.22250825121827,
+        "state_bytes": 1835016,
+        "story_ce_stddev": 0.11574063729711491
+      },
+      "heldout_next": {
+        "objective": "next",
+        "K": 4,
+        "halt": "none",
+        "halt_threshold": null,
+        "real": {
+          "tokens": 970,
+          "cross_entropy": 3.8907439851752454,
+          "perplexity": 48.94728903800002
+        },
+        "padding": {
+          "tokens": 0,
+          "cross_entropy": null,
+          "perplexity": null
+        },
+        "all": {
+          "tokens": 970,
+          "cross_entropy": 3.8907439851752454,
+          "perplexity": 48.94728903800002
+        },
+        "example_cross_entropies": [
+          4.948396315804765,
+          5.691333778481569,
+          3.6653465083170054,
+          3.738252245970703,
+          3.756562628338965,
+          3.0302477052863126,
+          3.414781835248433,
+          3.2641175348908864
+        ],
+        "mean_ticks": 4.0,
+        "work_tokens": 970,
+        "work_metrics_include_padding": true,
+        "elapsed_seconds": 12.323899200000596,
+        "tokens_per_second": 78.70885539212728,
+        "state_bytes": 1835016
+      },
+      "heldout_identity": {
+        "objective": "identity",
+        "K": 4,
+        "halt": "none",
+        "halt_threshold": null,
+        "real": {
+          "tokens": 978,
+          "cross_entropy": 12.547364734398771,
+          "perplexity": 281352.8161974267
+        },
+        "padding": {
+          "tokens": 0,
+          "cross_entropy": null,
+          "perplexity": null
+        },
+        "all": {
+          "tokens": 978,
+          "cross_entropy": 12.547364734398771,
+          "perplexity": 281352.8161974267
+        },
+        "example_cross_entropies": [
+          13.457331972969014,
+          12.302707226383063,
+          12.629880716340267,
+          12.765824099746169,
+          12.355792704209307,
+          12.290344106009798,
+          12.839883043938869,
+          12.064173481954867
+        ],
+        "mean_ticks": 4.0,
+        "work_tokens": 978,
+        "work_metrics_include_padding": true,
+        "elapsed_seconds": 12.062515699999494,
+        "tokens_per_second": 81.07761468033083,
+        "state_bytes": 1835016
+      },
+      "heldout_K1": {
+        "objective": "next",
+        "K": 1,
+        "halt": "none",
+        "halt_threshold": null,
+        "real": {
+          "tokens": 970,
+          "cross_entropy": 3.7153983588428474,
+          "perplexity": 41.074946393854084
+        },
+        "padding": {
+          "tokens": 0,
+          "cross_entropy": null,
+          "perplexity": null
+        },
+        "all": {
+          "tokens": 970,
+          "cross_entropy": 3.7153983588428474,
+          "perplexity": 41.074946393854084
+        },
+        "example_cross_entropies": [
+          4.882601653647759,
+          5.068807424387095,
+          3.444003038105599,
+          3.690090936450031,
+          3.7128531520727734,
+          2.863176909001731,
+          3.3579473168720715,
+          3.1264729879303346
+        ],
+        "mean_ticks": 1.0,
+        "work_tokens": 970,
+        "work_metrics_include_padding": true,
+        "elapsed_seconds": 6.432346500001586,
+        "tokens_per_second": 150.8003339061042,
+        "state_bytes": 655368,
+        "story_ce_stddev": 0.7970415197259976
+      }
+    }
+  ],
+  "halting": [
+    {
+      "objective": "next",
+      "K": 4,
+      "halt": "hidden",
+      "halt_threshold": 0.01,
+      "real": {
+        "tokens": 970,
+        "cross_entropy": 3.890744028244054,
+        "perplexity": 48.94729114610149
+      },
+      "padding": {
+        "tokens": 0,
+        "cross_entropy": null,
+        "perplexity": null
+      },
+      "all": {
+        "tokens": 970,
+        "cross_entropy": 3.890744028244054,
+        "perplexity": 48.94729114610149
+      },
+      "example_cross_entropies": [
+        4.948396112730453,
+        5.691333885371002,
+        3.6653463136119213,
+        3.7382523772023952,
+        3.756562745106283,
+        3.030247709598263,
+        3.4147818569401824,
+        3.2641178071744075
+      ],
+      "mean_ticks": 4.0,
+      "work_tokens": 970,
+      "work_metrics_include_padding": true,
+      "elapsed_seconds": 42.43067880000126,
+      "tokens_per_second": 22.86081739517142,
+      "state_bytes": 1835016,
+      "ce_delta_from_full": 4.306880851956407e-08
+    },
+    {
+      "objective": "next",
+      "K": 4,
+      "halt": "hidden",
+      "halt_threshold": 0.1,
+      "real": {
+        "tokens": 970,
+        "cross_entropy": 3.890744028244054,
+        "perplexity": 48.94729114610149
+      },
+      "padding": {
+        "tokens": 0,
+        "cross_entropy": null,
+        "perplexity": null
+      },
+      "all": {
+        "tokens": 970,
+        "cross_entropy": 3.890744028244054,
+        "perplexity": 48.94729114610149
+      },
+      "example_cross_entropies": [
+        4.948396112730453,
+        5.691333885371002,
+        3.6653463136119213,
+        3.7382523772023952,
+        3.756562745106283,
+        3.030247709598263,
+        3.4147818569401824,
+        3.2641178071744075
+      ],
+      "mean_ticks": 4.0,
+      "work_tokens": 970,
+      "work_metrics_include_padding": true,
+      "elapsed_seconds": 38.15002259999892,
+      "tokens_per_second": 25.42593513430913,
+      "state_bytes": 1835016,
+      "ce_delta_from_full": 4.306880851956407e-08
+    },
+    {
+      "objective": "next",
+      "K": 4,
+      "halt": "hidden",
+      "halt_threshold": 1.0,
+      "real": {
+        "tokens": 970,
+        "cross_entropy": 3.7929053518767217,
+        "perplexity": 44.3851676582822
+      },
+      "padding": {
+        "tokens": 0,
+        "cross_entropy": null,
+        "perplexity": null
+      },
+      "all": {
+        "tokens": 970,
+        "cross_entropy": 3.7929053518767217,
+        "perplexity": 44.3851676582822
+      },
+      "example_cross_entropies": [
+        4.911404748664123,
+        5.338229312210774,
+        3.5472023856761274,
+        3.727118139763525,
+        3.7510290155082693,
+        2.9400448748238266,
+        3.3624576532791712,
+        3.1708824508534708
+      ],
+      "mean_ticks": 2.0,
+      "work_tokens": 970,
+      "work_metrics_include_padding": true,
+      "elapsed_seconds": 25.70522239999991,
+      "tokens_per_second": 37.735522568363514,
+      "state_bytes": 1835016,
+      "ce_delta_from_full": -0.09783863329852371
+    },
+    {
+      "objective": "next",
+      "K": 4,
+      "halt": "kl",
+      "halt_threshold": 0.01,
+      "real": {
+        "tokens": 970,
+        "cross_entropy": 3.8931561131445878,
+        "perplexity": 49.06549867398114
+      },
+      "padding": {
+        "tokens": 0,
+        "cross_entropy": null,
+        "perplexity": null
+      },
+      "all": {
+        "tokens": 970,
+        "cross_entropy": 3.8931561131445878,
+        "perplexity": 49.06549867398114
+      },
+      "example_cross_entropies": [
+        4.9666771581438205,
+        5.62044480635997,
+        3.671031582767009,
+        3.7671327551284404,
+        3.77569997960602,
+        3.0007064983908243,
+        3.493623402151914,
+        3.2387671168603913
+      ],
+      "mean_ticks": 3.5484536082474225,
+      "work_tokens": 970,
+      "work_metrics_include_padding": true,
+      "elapsed_seconds": 67.91812869999922,
+      "tokens_per_second": 14.281901144311286,
+      "state_bytes": 1835016,
+      "ce_delta_from_full": 0.0024121279693423148
+    }
+  ],
+  "padding_probe_stories": 2,
+  "padding_2048": {
+    "objective": "next",
+    "K": 4,
+    "halt": "none",
+    "halt_threshold": null,
+    "real": {
+      "tokens": 339,
+      "cross_entropy": 0.47338870697700974,
+      "perplexity": 1.6054253017234659
+    },
+    "padding": {
+      "tokens": 3755,
+      "cross_entropy": 15.403451038264086,
+      "perplexity": 4893659.9535912005
+    },
+    "all": {
+      "tokens": 4094,
+      "cross_entropy": 14.167180610734452,
+      "perplexity": 1421439.4463297634
+    },
+    "example_cross_entropies": [
+      0.5969430512650883,
+      0.36030506983198873
+    ],
+    "mean_ticks": 4.0,
+    "work_tokens": 4094,
+    "work_metrics_include_padding": true,
+    "elapsed_seconds": 38.05836709999858,
+    "tokens_per_second": 107.57161465290909,
+    "state_bytes": 1835016
+  },
+  "fixed_K": [
+    {
+      "K": 4,
+      "objective": "next",
+      "halt": "none",
+      "halt_threshold": null,
+      "real": {
+        "tokens": 970,
+        "cross_entropy": 3.8907439851752454,
+        "perplexity": 48.94728903800002
+      },
+      "padding": {
+        "tokens": 0,
+        "cross_entropy": null,
+        "perplexity": null
+      },
+      "all": {
+        "tokens": 970,
+        "cross_entropy": 3.8907439851752454,
+        "perplexity": 48.94728903800002
+      },
+      "example_cross_entropies": [
+        4.948396315804765,
+        5.691333778481569,
+        3.6653465083170054,
+        3.738252245970703,
+        3.756562628338965,
+        3.0302477052863126,
+        3.414781835248433,
+        3.2641175348908864
+      ],
+      "mean_ticks": 4.0,
+      "work_tokens": 970,
+      "work_metrics_include_padding": true,
+      "elapsed_seconds": 12.323899200000596,
+      "tokens_per_second": 78.70885539212728,
+      "state_bytes": 1835016,
+      "story_ce_stddev": 0.9097978225366911
+    },
+    {
+      "objective": "next",
+      "K": 2,
+      "halt": "none",
+      "halt_threshold": null,
+      "real": {
+        "tokens": 970,
+        "cross_entropy": 3.7929054172027596,
+        "perplexity": 44.38517055778944
+      },
+      "padding": {
+        "tokens": 0,
+        "cross_entropy": null,
+        "perplexity": null
+      },
+      "all": {
+        "tokens": 970,
+        "cross_entropy": 3.7929054172027596,
+        "perplexity": 44.38517055778944
+      },
+      "example_cross_entropies": [
+        4.911404809705994,
+        5.338229232722026,
+        3.5472024367265376,
+        3.727117957180301,
+        3.751029072956939,
+        2.940045349101681,
+        3.3624575465437374,
+        3.1708826968986283
+      ],
+      "mean_ticks": 2.0,
+      "work_tokens": 970,
+      "work_metrics_include_padding": true,
+      "elapsed_seconds": 5.676830600001267,
+      "tokens_per_second": 170.86999213958993,
+      "state_bytes": 1048584,
+      "story_ce_stddev": 0.8438491933351528
+    },
+    {
+      "objective": "next",
+      "K": 3,
+      "halt": "none",
+      "halt_threshold": null,
+      "real": {
+        "tokens": 970,
+        "cross_entropy": 3.8509058145461608,
+        "perplexity": 47.035649516549455
+      },
+      "padding": {
+        "tokens": 0,
+        "cross_entropy": null,
+        "perplexity": null
+      },
+      "all": {
+        "tokens": 970,
+        "cross_entropy": 3.8509058145461608,
+        "perplexity": 47.035649516549455
+      },
+      "example_cross_entropies": [
+        4.920737918666474,
+        5.5638878564976215,
+        3.614610204523554,
+        3.7090473123418173,
+        3.7496528260747106,
+        3.005695966371898,
+        3.4116679369641547,
+        3.219444737366335
+      ],
+      "mean_ticks": 3.0,
+      "work_tokens": 970,
+      "work_metrics_include_padding": true,
+      "elapsed_seconds": 7.142376899999363,
+      "tokens_per_second": 135.8091309911252,
+      "state_bytes": 1441800,
+      "story_ce_stddev": 0.8825566073510382
+    },
+    {
+      "objective": "next",
+      "K": 1,
+      "halt": "none",
+      "halt_threshold": null,
+      "real": {
+        "tokens": 970,
+        "cross_entropy": 3.7153983588428474,
+        "perplexity": 41.074946393854084
+      },
+      "padding": {
+        "tokens": 0,
+        "cross_entropy": null,
+        "perplexity": null
+      },
+      "all": {
+        "tokens": 970,
+        "cross_entropy": 3.7153983588428474,
+        "perplexity": 41.074946393854084
+      },
+      "example_cross_entropies": [
+        4.882601653647759,
+        5.068807424387095,
+        3.444003038105599,
+        3.690090936450031,
+        3.7128531520727734,
+        2.863176909001731,
+        3.3579473168720715,
+        3.1264729879303346
+      ],
+      "mean_ticks": 1.0,
+      "work_tokens": 970,
+      "work_metrics_include_padding": true,
+      "elapsed_seconds": 6.432346500001586,
+      "tokens_per_second": 150.8003339061042,
+      "state_bytes": 655368,
+      "story_ce_stddev": 0.7970415197259976
+    }
+  ],
+  "fixed_K_train_candidate": [
+    {
+      "objective": "next",
+      "K": 4,
+      "halt": "none",
+      "halt_threshold": null,
+      "real": {
+        "tokens": 1016,
+        "cross_entropy": 0.4117158712411894,
+        "perplexity": 1.5094055098823962
+      },
+      "padding": {
+        "tokens": 0,
+        "cross_entropy": null,
+        "perplexity": null
+      },
+      "all": {
+        "tokens": 1016,
+        "cross_entropy": 0.4117158712411894,
+        "perplexity": 1.5094055098823962
+      },
+      "example_cross_entropies": [
+        0.4762651165604431,
+        0.2377095440439064,
+        0.5915902732332594,
+        0.3709141449839166,
+        0.44159194110440914,
+        0.3622518376322137,
+        0.5113857002421484,
+        0.30201841212921837
+      ],
+      "mean_ticks": 4.0,
+      "work_tokens": 1016,
+      "work_metrics_include_padding": true,
+      "elapsed_seconds": 13.156785799999852,
+      "tokens_per_second": 77.22250825121827,
+      "state_bytes": 1835016,
+      "story_ce_stddev": 0.11574063729711491
+    },
+    {
+      "objective": "next",
+      "K": 1,
+      "halt": "none",
+      "halt_threshold": null,
+      "real": {
+        "tokens": 1016,
+        "cross_entropy": 0.786837928272596,
+        "perplexity": 2.196440132658022
+      },
+      "padding": {
+        "tokens": 0,
+        "cross_entropy": null,
+        "perplexity": null
+      },
+      "all": {
+        "tokens": 1016,
+        "cross_entropy": 0.786837928272596,
+        "perplexity": 2.196440132658022
+      },
+      "example_cross_entropies": [
+        0.7723007505318685,
+        0.504892897345749,
+        0.9322383653938103,
+        0.8570830644265103,
+        0.9325598723834424,
+        0.6881087911672759,
+        1.0114744532290538,
+        0.5960452317030583
+      ],
+      "mean_ticks": 1.0,
+      "work_tokens": 1016,
+      "work_metrics_include_padding": true,
+      "elapsed_seconds": 4.7326109999994515,
+      "tokens_per_second": 214.68064880044395,
+      "state_bytes": 655368,
+      "story_ce_stddev": 0.1787359365844817
+    },
+    {
+      "objective": "next",
+      "K": 2,
+      "halt": "none",
+      "halt_threshold": null,
+      "real": {
+        "tokens": 1016,
+        "cross_entropy": 0.45401387815363564,
+        "perplexity": 1.5746198501395792
+      },
+      "padding": {
+        "tokens": 0,
+        "cross_entropy": null,
+        "perplexity": null
+      },
+      "all": {
+        "tokens": 1016,
+        "cross_entropy": 0.45401387815363564,
+        "perplexity": 1.5746198501395792
+      },
+      "example_cross_entropies": [
+        0.4906789667703973,
+        0.24462302499824282,
+        0.6219311090796158,
+        0.40977136086176175,
+        0.5154207998543073,
+        0.38225121601307344,
+        0.6325245854653571,
+        0.3349099621863295
+      ],
+      "mean_ticks": 2.0,
+      "work_tokens": 1016,
+      "work_metrics_include_padding": true,
+      "elapsed_seconds": 6.262843400001657,
+      "tokens_per_second": 162.22663335310781,
+      "state_bytes": 1048584,
+      "story_ce_stddev": 0.13644201281157609
+    },
+    {
+      "objective": "next",
+      "K": 3,
+      "halt": "none",
+      "halt_threshold": null,
+      "real": {
+        "tokens": 1016,
+        "cross_entropy": 0.4026800863624488,
+        "perplexity": 1.4958282792443796
+      },
+      "padding": {
+        "tokens": 0,
+        "cross_entropy": null,
+        "perplexity": null
+      },
+      "all": {
+        "tokens": 1016,
+        "cross_entropy": 0.4026800863624488,
+        "perplexity": 1.4958282792443796
+      },
+      "example_cross_entropies": [
+        0.4494346331475682,
+        0.22714882536321937,
+        0.5793016276819133,
+        0.3575985534955366,
+        0.44595670527605835,
+        0.3461607600329444,
+        0.5224106168010277,
+        0.29342896910132216
+      ],
+      "mean_ticks": 3.0,
+      "work_tokens": 1016,
+      "work_metrics_include_padding": true,
+      "elapsed_seconds": 7.20215239999925,
+      "tokens_per_second": 141.0689393354278,
+      "state_bytes": 1441800,
+      "story_ce_stddev": 0.11805763195030639
+    }
+  ],
+  "random_next": {
+    "objective": "next",
+    "K": 4,
+    "halt": "none",
+    "halt_threshold": null,
+    "real": {
+      "tokens": 127,
+      "cross_entropy": 16.00601965235913,
+      "perplexity": 8939763.139710117
+    },
+    "padding": {
+      "tokens": 0,
+      "cross_entropy": null,
+      "perplexity": null
+    },
+    "all": {
+      "tokens": 127,
+      "cross_entropy": 16.00601965235913,
+      "perplexity": 8939763.139710117
+    },
+    "example_cross_entropies": [
+      16.00601965235913
+    ],
+    "mean_ticks": 4.0,
+    "work_tokens": 127,
+    "work_metrics_include_padding": true,
+    "elapsed_seconds": 1.0607653000006394,
+    "tokens_per_second": 119.72488164905418,
+    "state_bytes": 1835016
+  },
+  "random_identity": {
+    "objective": "identity",
+    "K": 4,
+    "halt": "none",
+    "halt_threshold": null,
+    "real": {
+      "tokens": 128,
+      "cross_entropy": 15.91097555309534,
+      "perplexity": 8129220.139281059
+    },
+    "padding": {
+      "tokens": 0,
+      "cross_entropy": null,
+      "perplexity": null
+    },
+    "all": {
+      "tokens": 128,
+      "cross_entropy": 15.91097555309534,
+      "perplexity": 8129220.139281059
+    },
+    "example_cross_entropies": [
+      15.91097555309534
+    ],
+    "mean_ticks": 4.0,
+    "work_tokens": 128,
+    "work_metrics_include_padding": true,
+    "elapsed_seconds": 1.0710131000014371,
+    "tokens_per_second": 119.51301062501312,
+    "state_bytes": 1835016
+  }
+}

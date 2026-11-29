@@ -1,3 +1,5 @@
+> Historical implementation/review notes. Current behavior and measured limits are documented in [README](README.md), [STATUS](STATUS.md), and [the training guide](docs/training.md). Older performance, quantization, and production-readiness claims below are not current guarantees.
+
 # Critical Bugs and Fixes Required
 
 Based on detailed empirical analysis using NumPy port of forward pass.

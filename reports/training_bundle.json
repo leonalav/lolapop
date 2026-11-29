@@ -1,0 +1,9 @@
+{
+  "path": "A:\\lolapop\\artifacts\\gpu_training_bundle.zip",
+  "bytes": 24740210,
+  "sha256": "9f594e35a668cb4eef322360adae7cd33f7d664adac8d52b985f64036d18e27f",
+  "files": 56,
+  "verified_all_entry_hashes": true,
+  "contains_real_100k_corpus": true,
+  "contains_old_checkpoint900": false
+}

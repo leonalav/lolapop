@@ -220,7 +220,7 @@ def test_single_batch_overfit():
         )
         logits = result['logits']
         
-        loss = F.cross_entropy(logits.view(-1, VOCAB_SIZE), target_ids.view(-1))
+        loss = F.cross_entropy(logits.reshape(-1, VOCAB_SIZE), target_ids.reshape(-1))
         
         optimizer.zero_grad()
         loss.backward()

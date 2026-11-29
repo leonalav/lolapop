@@ -1,0 +1,117 @@
+{
+  "environment": {
+    "torch": "2.10.0+cpu",
+    "cuda": null,
+    "cuda_available": false,
+    "fla-core": null,
+    "triton": null
+  },
+  "model": {
+    "path": "A:\\lolapop\\checkpoints\\training_smoke\\best.pt",
+    "vocab_size": 50304,
+    "d_model": 32,
+    "d_ff": 64,
+    "num_heads": 4,
+    "if_k": 0.5,
+    "parameters": 1673632,
+    "cpu_projection": "per-row fp32 bmm before IF quantization",
+    "bare_weights": false,
+    "config_source": "checkpoint config"
+  },
+  "data_hash": "a163b0bcd46459ba5ef3ac7a24fd187e6b0afe83b4cf5b4d4018d78ce3ce2a94",
+  "stories": 2,
+  "train_probe_stories": 2,
+  "max_tokens": 16,
+  "smoke": true,
+  "sweep": [
+    {
+      "K": 1,
+      "train_ce": 10.777252197265625,
+      "validation_ce": 10.77638651529948,
+      "train": {
+        "K": 1,
+        "tokens": 30,
+        "cross_entropy": 10.777252197265625,
+        "perplexity": 47918.27320881711,
+        "elapsed_seconds": 0.03315580000025875,
+        "tokens_per_second": 904.8190663403047
+      },
+      "validation": {
+        "K": 1,
+        "tokens": 30,
+        "cross_entropy": 10.77638651529948,
+        "perplexity": 47876.80917377456,
+        "elapsed_seconds": 0.022316999999929976,
+        "tokens_per_second": 1344.2667025179967
+      }
+    },
+    {
+      "K": 4,
+      "train_ce": 10.774623616536458,
+      "validation_ce": 10.773736572265625,
+      "train": {
+        "K": 4,
+        "tokens": 30,
+        "cross_entropy": 10.774623616536458,
+        "perplexity": 47792.48155846854,
+        "elapsed_seconds": 0.05661030000010214,
+        "tokens_per_second": 529.9388980440992
+      },
+      "validation": {
+        "K": 4,
+        "tokens": 30,
+        "cross_entropy": 10.773736572265625,
+        "perplexity": 47750.10630865307,
+        "elapsed_seconds": 0.08189609999999448,
+        "tokens_per_second": 366.3178100056294
+      }
+    }
+  ],
+  "passed": false,
+  "eos": {
+    "finished": 0,
+    "total": 1,
+    "max_new_tokens": 4,
+    "greedy": true,
+    "records": [
+      {
+        "prompt_ids": [
+          7454,
+          2402,
+          257,
+          640,
+          11,
+          612,
+          373,
+          257,
+          1310,
+          2933,
+          3706,
+          4186
+        ],
+        "new_tokens": 4,
+        "ended_with_eos": false,
+        "token_ids": [
+          4186,
+          4186,
+          4186,
+          4186
+        ]
+      }
+    ]
+  },
+  "acceptance": {
+    "passed": false,
+    "gates": {
+      "heldout_sample": false,
+      "train_validation_gap": true,
+      "eos_completion": false
+    },
+    "selected_K": 4,
+    "gap_nats": -0.0008870442708328596,
+    "drop_to_shallow": false,
+    "eos_finished": 0,
+    "eos_prompts": 1,
+    "limitation": "EOS gate covers these prompts and generation limit only; not all possible continuations."
+  }
+}

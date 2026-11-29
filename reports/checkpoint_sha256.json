@@ -1,0 +1,27 @@
+[
+  {
+    "file": "model_700.pt",
+    "bytes": 184597816,
+    "sha256": "cd752766d932e5bb51bf5d9cd32882e3c742f773cca81fbd9087a0c56698c1b9"
+  },
+  {
+    "file": "model_750.pt",
+    "bytes": 184597816,
+    "sha256": "650c91834394d86704c062f347f7639ea74cf87893ead1a75d0c5bed89256e40"
+  },
+  {
+    "file": "model_800.pt",
+    "bytes": 184597816,
+    "sha256": "df322b7e4e3a922636e39a2abf53d50612f3bc0f2f9a1e4c101060ea7d7f972e"
+  },
+  {
+    "file": "model_850.pt",
+    "bytes": 184597816,
+    "sha256": "e7e4f62a494e0e37039a3aeb39cfe4c2241e283e362ac64b10ec1f6c22463ca9"
+  },
+  {
+    "file": "model_900.pt",
+    "bytes": 184597816,
+    "sha256": "ea962b80f01c70f1897c7275b54c4963d65e5bafc9a964b6e1f2c88717795e12"
+  }
+]

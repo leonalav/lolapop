@@ -1,0 +1,43 @@
+{
+  "format": "packed-uint16-le-v1",
+  "seq_len": 512,
+  "seed": 42,
+  "eos_token_id": 50256,
+  "source": "roneneldan/TinyStories",
+  "revision": "f54c09fd23315a6f9c86f9dc80f725de7d8f9c64",
+  "tokenizer": {
+    "name": "gpt2",
+    "vocab_size": 50304
+  },
+  "smoke_allow_small": false,
+  "selection": {
+    "validation": "seeded-uniform-unique-reservoir",
+    "train": "first-unique-excluding-all-official-validation",
+    "train_probe": "seeded-uniform-training-reservoir"
+  },
+  "splits": {
+    "train": {
+      "bin": "train.bin",
+      "tokens": 21937723,
+      "stories": 100000,
+      "sha256": "84eaf3da0603e76292686d2f66308514db40a94492152b5e12aa396e4cf40697"
+    },
+    "validation": {
+      "bin": "validation.bin",
+      "tokens": 435791,
+      "stories": 2000,
+      "sha256": "b86909300a85ad053106ea2ceb40f54625d28a22b3abcfc1fda0f7d1b7eebb3f",
+      "jsonl": "validation.jsonl",
+      "jsonl_sha256": "3450374e1fb3d483409470bcab2e37e9eee04dea448bb821a692cea898fd54f5"
+    },
+    "train_probe": {
+      "bin": "train_probe.bin",
+      "tokens": 440151,
+      "stories": 2000,
+      "sha256": "2499575c46906c4135a6336cd2d648ac31197735ef24f40ba4597c117cd81c8f",
+      "jsonl": "train_probe.jsonl",
+      "jsonl_sha256": "97787b678486c23ca764886b14a7a42b031e133b9e059e961e7710db8d43f0ad"
+    }
+  },
+  "data_hash": "f66e9e4c50a3f82e8c347fb58d9dbafe26f27c7b3a4775b11531a8616d82def7"
+}

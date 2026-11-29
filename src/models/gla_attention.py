@@ -13,6 +13,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from typing import Optional, Tuple
 import math
+from .cpu_linear import CPUStableLinear
 
 
 class KeyTiedGLA(nn.Module):
@@ -49,14 +50,15 @@ class KeyTiedGLA(nn.Module):
         self.d_model = d_model
         self.num_heads = num_heads
         self.d_head = d_head or (d_model // num_heads)
+        self.backend = 'reference'  # CPU reference; training CLI explicitly selects CUDA FLA.
         
         assert d_model % num_heads == 0, "d_model must be divisible by num_heads"
         
         # Projections for Q, K, V, O.
-        self.q_proj = nn.Linear(d_model, num_heads * self.d_head, bias=bias)
-        self.k_proj = nn.Linear(d_model, num_heads * self.d_head, bias=bias)
-        self.v_proj = nn.Linear(d_model, num_heads * self.d_head, bias=bias)
-        self.o_proj = nn.Linear(num_heads * self.d_head, d_model, bias=bias)
+        self.q_proj = CPUStableLinear(d_model, num_heads * self.d_head, bias=bias)
+        self.k_proj = CPUStableLinear(d_model, num_heads * self.d_head, bias=bias)
+        self.v_proj = CPUStableLinear(d_model, num_heads * self.d_head, bias=bias)
+        self.o_proj = CPUStableLinear(num_heads * self.d_head, d_model, bias=bias)
         
         # Initialize with smaller variance to stabilize training.
         for proj in [self.q_proj, self.k_proj, self.v_proj, self.o_proj]:
@@ -95,6 +97,12 @@ class KeyTiedGLA(nn.Module):
         q = q.view(batch, seq_len, self.num_heads, self.d_head)
         k = k.view(batch, seq_len, self.num_heads, self.d_head)
         v = v.view(batch, seq_len, self.num_heads, self.d_head)
+
+        if self.backend == 'fla':
+            from .training_gla import fla_gla
+            output, final_state = fla_gla(q, k, v, initial_state=recurrent_state,
+                                          output_final_state=return_state)
+            return self.o_proj(output.reshape(batch, seq_len, -1)), final_state
         
         # Initialize or retrieve recurrent states (per head, FP32).
         if recurrent_state is None:

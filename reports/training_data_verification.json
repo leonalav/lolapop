@@ -1,0 +1,32 @@
+{
+  "data_hash": "f66e9e4c50a3f82e8c347fb58d9dbafe26f27c7b3a4775b11531a8616d82def7",
+  "source": "roneneldan/TinyStories",
+  "revision": "f54c09fd23315a6f9c86f9dc80f725de7d8f9c64",
+  "seed": 42,
+  "checks": [
+    {
+      "split": "train",
+      "stories": 100000,
+      "tokens": 21937723,
+      "eos_targets": 100000,
+      "sha256": "84eaf3da0603e76292686d2f66308514db40a94492152b5e12aa396e4cf40697"
+    },
+    {
+      "split": "validation",
+      "stories": 2000,
+      "tokens": 435791,
+      "eos_targets": 2000,
+      "sha256": "b86909300a85ad053106ea2ceb40f54625d28a22b3abcfc1fda0f7d1b7eebb3f",
+      "jsonl_repacked_sha256_matches": true
+    },
+    {
+      "split": "train_probe",
+      "stories": 2000,
+      "tokens": 440151,
+      "eos_targets": 2000,
+      "sha256": "2499575c46906c4135a6336cd2d648ac31197735ef24f40ba4597c117cd81c8f",
+      "jsonl_repacked_sha256_matches": true
+    }
+  ],
+  "passed": true
+}

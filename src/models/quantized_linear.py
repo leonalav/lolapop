@@ -13,6 +13,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from typing import Optional, Tuple
+from .cpu_linear import cpu_linear
 
 
 class AdaptiveIFLinear(nn.Module):
@@ -96,7 +97,10 @@ class AdaptiveIFLinear(nn.Module):
         )
         
         # Standard linear transformation.
-        y = F.linear(x_quantized, self.weight, self.bias)
+        if not self.training and x_quantized.device.type == 'cpu' and x_quantized.dtype == torch.float32:
+            y = cpu_linear(x_quantized, self.weight, self.bias)
+        else:
+            y = F.linear(x_quantized, self.weight, self.bias)
         
         # Reshape output to match input batch/seq dims.
         output_shape = orig_shape[:-1] + (self.out_features,)

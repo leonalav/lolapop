@@ -34,7 +34,7 @@ ENV/
 *~
 
 # Data and checkpoints
-data/
+/data/
 *.bin
 checkpoints/
 logs/
@@ -46,6 +46,12 @@ runs/
 # System
 .DS_Store
 .ipynb_checkpoints/
+.pytest_cache/
+.pytest-tmp/
+.pytest-tmp-*/
+.training-deps/
+.training-smoke-*/
+/artifacts/
 
 # Temporary files
 *.tmp

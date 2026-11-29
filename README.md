@@ -1,238 +1,96 @@
-# Spiking GLA Transformer: 48.3M-Parameter Recurrent Language Model
+# Lolapop: 46.1M-parameter recurrent language model
 
-A mathematically compatible architecture combining **leak-free Integrate-and-Fire (IF) quantization**, **Key-Tied Gated Linear Attention (GLA)**, and **Prelude–Core–Coda latent recurrent depth** for efficient training on a single GPU and fast CPU inference.
+The model has **46,144,000 parameters**: two prelude GLA layers, three shared
+core layers unrolled K times, two feed-forward coda layers and tied GPT-2
+embeddings (50,304 rows, width 512, FFN width 1,408, eight attention heads).
 
-## Architecture Overview
+The CPU inference engine is accepted. The old 700-900 checkpoints are rejected
+for memorization: candidate training loss falls while held-out loss rises.
+See [the measured audit](reports/inference_audit.md). Inference features are
+frozen until a checkpoint generalizes. There is **no INT8 weight inference path**.
+Weights/state are fp32; activation fake quantization matches training.
 
-### Layers & Parameters
-- **Prelude (2 layers):** Maps token embedding to initial latent state.
-- **Core (3 shared layers, $K$ ticks):** Applies residual input injection at each tick to prevent fixed-point collapse.
-- **Coda (2 layers + LM head):** Projects latent to vocabulary.
-- **Total:** 48.3M parameters (tied embeddings, 50,304 vocab, $d_{model}=512$, $d_{ff}=1408$).
+## One training entry point
 
-### Key Components
+**[notebook.ipynb](notebook.ipynb) is the primary, self-contained training file.**
+Upload it alone to a Linux CUDA notebook runtime and Run all. It embeds all fixed
+model/data/training/audit source, installs dependencies, and prepares the corpus;
+no separate repository or ZIP is required. Its configuration is in the first cell.
+It materializes and launches the same canonical `src/training/train.py` code,
+avoiding a second divergent trainer. Warmup
+**updates weights**. CUDA training requires FLA's chunked GLA kernel, with
+`g = logsigmoid(-k)` and `scale=1.0`; no Python-scan fallback is allowed.
 
-#### 1. Leak-Free Adaptive-Threshold IF Folding
-- Per-token, per-layer adaptive threshold: $V_{\text{th}}(\mathbf{x}) = \frac{1}{k \cdot d_{\text{in}}} \sum_i |x_i|$ (detached).
-- Integer spike encoding: $\mathbf{s}_{\text{INT}} = \text{clip}(\lfloor \mathbf{x} / V_{\text{th}} \rceil, -4, +4)$ (9 levels).
-- STE backward: Hard mask $\mathbf{1}_{|x| \le 4 V_{\text{th}}}$ gates gradients (~93% of values in-range).
-- CPU equivalence: Single INT8 GEMV instead of $D\times$ DRAM reads.
+Install into an existing CUDA PyTorch >=2.7 environment:
 
-#### 2. Key-Tied Gated Linear Attention (O(1) Sequence Memory)
-- Per-tick recurrent state: $\mathbf{S}_t^{(m)} = \mathbf{S}_{t-1}^{(m)} \odot (\boldsymbol{\alpha}_t^{(m)} \mathbf{1}^\top) + \mathbf{k}_t^{(m)} (\mathbf{v}_t^{(m)})^\top$.
-- Forget gate tied to key: $\boldsymbol{\alpha}_t^{(m)} = 1 - \sigma(\mathbf{k}_t^{(m)})$.
-- FP32 state: $\mathbf{S}_t^{(m)} \in \mathbb{R}^{d_k \times d_v}$ (8 heads, 64 dims each = 0.92 MB across 7 layers, fits in CPU L2/L3).
-- Early exit: Carry forward state at zero compute cost.
-
-#### 3. Per-Tick Recurrent Depth Without Decay Corruption
-- Each tick $m$ reads $\mathbf{S}_{t-1}^{(m)}$, applies core layers, produces $\mathbf{h}_t^{(m)}$.
-- Residual input injection prevents fixed-point collapse: $\tilde{\mathbf{h}} = \text{RMSNorm}(\mathbf{h}_t^{(m-1)} + \mathbf{h}_t^{(0)})$.
-- State commits only at final tick $m=K$; intermediate ticks read-only preserve temporal decay.
-- Effective depth at $K=4$: $2 + (3 \times 4) + 2 = 16$ layers.
-
-### Training Schedule
-
-1. **Warmup (20% of steps):** $K=1$ fixed to stabilize activation distributions.
-2. **Randomized Depth (80% of steps):** $K \sim \text{LogNormal}(\bar{K}=4, [1, 8])$ per micro-batch.
-3. **Gradient Flow:** `torch.no_grad()` for ticks $1 \dots \max(0, K-4)$; backprop through final $\min(K, 4)$ ticks.
-4. **Loss:** Single CrossEntropyLoss on final tick; no auxiliary heads on intermediate ticks.
-
-## Setup
-
-### Requirements
-- Python 3.10+
-- PyTorch 2.0+
-- NumPy
-- tiktoken (GPT-2 tokenizer)
-- datasets (for Hugging Face integration, optional)
-- tensorboard (for logging)
-
-### Installation
 ```bash
-pip install torch tiktoken datasets tensorboard numpy
-cd /path/to/lolapop
+pip install -r requirements-gpu.txt
+python -m src.data.dataset --output-dir data/tinystories --train-stories 100000 --validation-stories 2000 --seed 42
+python -m src.training.train --manifest data/tinystories/manifest.json --device cuda --backend fla --precision fp32 --max-steps 10000 --eval-interval 100 --checkpoint-interval 50 --checkpoint-dir checkpoints/tinystories_100k --log-dir logs/tinystories_100k
 ```
 
-## Usage
+Preparation reads TinyStories' `text` column and streams complete stories with
+EOS separators. EOS stays a genuine target. Only missing tail labels use -100.
+A fixed seed samples 2,000 stories from the official validation split; all
+validation text is excluded from training. A fixed training probe measures the
+gap. `--full` prepares the entire training split. `manifest.json` records the
+immutable source revision, seed, tokenizer, split sizes and content checksums.
 
-### 1. Run Unit Tests
-Verify IF equivalence, gradient flow, and architecture:
+The trainer validates fixed K=1 and K=4 every 100 updates (configurable 100-250),
+using token-weighted CE. It saves every 50 updates, best per-K checkpoints, and
+`best.pt` for the lowest validation CE. Each checkpoint contains config, IF
+`if_k`, heads, data hash, seed, optimizer/RNG state and exact resume position.
+The LR cosine follows the configured run length; weight decay defaults to 0.1.
+The default random-depth range is 1-4 after the initial K=1 depth warmup.
+
+The tied head loss is tiled/checkpointed to avoid retaining B x T x V logits for
+backward. Only fp32 training is enabled until mixed precision has separate CE
+parity evidence. FLA throughput and utilization must be measured on the GPU;
+there is no verified 100k-token/s claim.
+
+## Required GPU checks and acceptance gates
+
+Before retraining, supply checkpoint 900 for the direct comparison:
+
 ```bash
-cd src/tests
-python test_architecture.py
+python scripts/compare_training_backends.py --checkpoint src/models/lolapop_checkpoints/model_900.pt --data data/tinystories/validation.jsonl --stories 500 --max-tokens 512
 ```
 
-Expected output:
-```
-==============================================================
-Testing AdaptiveIFLinear
-==============================================================
-IF folding relative error: 1.23e-06
-Gradient stats: mean=0.0012, max=0.0345
-V_th detachment verified (gradients flow through STE mask only)
+This checks actual CUDA model/reference recurrence versus CPU scan CE within
+0.05 nats, and FLA versus CPU within 0.02, at K=1 and K=4. Missing CUDA produces
+an unavailable report and nonzero exit; it never counts as passing.
 
-==============================================================
-Testing KeyTiedGLA
-==============================================================
-Per-tick state independence verified
-State carry-forward verified
+After training:
 
-==============================================================
-Testing SpikingGLATransformer
-==============================================================
-Total parameters: 48,254,208
-Forward pass K=1: logits shape torch.Size([2, 64, 50304]), max 1.23, min -0.95
-Forward pass K=4: 4 ticks, final logits shape torch.Size([2, 64, 50304])
-Generated sequence: shape torch.Size([1, 30])
-
-==============================================================
-All tests passed!
-==============================================================
-```
-
-### 2. Prepare Dataset (Stage 0: TinyStories)
 ```bash
-cd src/training
-python train.py --prepare-data --data-path ./data/tinystories.bin --seq-len 1024
+python scripts/audit_training.py --checkpoint checkpoints/tinystories_100k/best.pt --manifest data/tinystories/manifest.json --stories 500 --max-tokens 512 --K 1 2 3 4 --device cuda
 ```
 
-This downloads TinyStories from Hugging Face, tokenizes with GPT-2 vocabulary (50,304), and creates a `.bin` dataset.
+The audit compares 500 validation and candidate training stories with a 512-token
+cap, sweeps K and probes greedy EOS stopping. It requires a train/validation gap
+below 0.3 nats and EOS completion on all tested prompts. If K4 fails to beat K1,
+use `--depth-mode fixed --fixed-K 1` for a fresh shallow run. A failed gate is
+reported, not waived. Detailed commands and evidence are in
+[the training guide](docs/training.md) and [current status](STATUS.md).
 
-### 3. Train on T4 / L4 / A100
+## Accepted CPU inference
 
-#### T4 (16 GB VRAM)
 ```bash
-cd src/training
-python train.py \
-  --data-path ./data/tinystories.bin \
-  --batch-size 8 \
-  --seq-len 1024 \
-  --num-epochs 1 \
-  --lr 1e-3 \
-  --device cuda \
-  --log-dir ./logs \
-  --checkpoint-dir ./checkpoints
+python infer.py generate --prompt "Once upon a time" --max-new-tokens 80
+python infer.py verify --output reports/checkpoint_verification.json
 ```
 
-#### L4 (24 GB VRAM)
+State is constant in sequence length (1.75 MiB per sequence at K4), with two
+prelude matrices and three independent matrices per tick. Prefill processes
+bounded chunks and computes the vocabulary head only at the last position.
+Full K is the default. [Inference usage and numerical details](docs/inference.md).
+
+## Local verification
+
 ```bash
-python train.py \
-  --data-path ./data/tinystories.bin \
-  --batch-size 16 \
-  --seq-len 1024 \
-  --num-epochs 1 \
-  --lr 1e-3 \
-  --device cuda
+python -m pytest src/tests -q --basetemp .pytest-tmp
 ```
 
-#### A100 (40/80 GB VRAM)
-```bash
-python train.py \
-  --data-path ./data/tinystories.bin \
-  --batch-size 32 \
-  --seq-len 2048 \
-  --num-epochs 1 \
-  --lr 1e-3 \
-  --device cuda
-```
-
-### 4. Monitor Training
-```bash
-tensorboard --logdir ./logs --port 6006
-# Open http://localhost:6006 in browser
-```
-
-### 5. Resume from Checkpoint
-```bash
-python train.py \
-  --data-path ./data/tinystories.bin \
-  --batch-size 8 \
-  --load-checkpoint ./checkpoints/ckpt_step_5000.pt
-```
-
-## Implementation Details
-
-### File Structure
-```
-lolapop/
-├── src/
-│   ├── models/
-│   │   ├── __init__.py
-│   │   ├── quantized_linear.py          # AdaptiveIFLinear + STE
-│   │   ├── gla_attention.py             # KeyTiedGLA with per-tick state
-│   │   └── architecture.py              # Prelude–Core–Coda full model
-│   ├── data/
-│   │   └── dataset.py                   # Binary dataset, tokenizer, loader
-│   ├── training/
-│   │   └── train.py                     # Main training loop
-│   └── tests/
-│       └── test_architecture.py         # Unit tests
-├── README.md
-└── .gitignore
-```
-
-### Key Classes
-
-#### `AdaptiveIFLinear`
-- Input: `x` of shape `(batch, seq, in_features)`.
-- Compute detached `V_th = mean(|x|) / 2` per token.
-- Quantize to `s_int in {-4, ..., +4}`.
-- Reconstruct: `x_hat = s_int * V_th`.
-- Apply linear: `y = W @ x_hat + b`.
-- STE mask: Gradients only within `[-4*V_th, +4*V_th]`.
-
-#### `KeyTiedGLA`
-- Maintains per-head FP32 state `S_t^{(m)}` across ticks.
-- Forget gate: `alpha_t = 1 - sigmoid(k_t)`.
-- State update: `S_t = S_prev * (alpha ⊙ 1^T) + k @ v^T`.
-- Output: `o_t = S_t^T @ q_t`.
-- Early halt: Carry `S_t` forward at zero cost.
-
-#### `SpikingGLATransformer`
-- Prelude (2 CoreBlocks) → Core (3 CoreBlocks, unrolled K ticks) → Coda (2 CoreBlocks + LM head).
-- Each CoreBlock: RMSNorm + GLA + RMSNorm + SwiGLU.
-- Input injection: `h_norm = RMSNorm(h + h_initial)`.
-- Generation with KL-based early halt.
-
-### Dataset Format
-
-`.bin` files store token sequences as contiguous `uint16` arrays:
-- Example: 100M tokens of TinyStories.
-- Tokenizer: `tiktoken.get_encoding("gpt2")` (50,257 → padded to 50,304).
-- Sequence length: 1024 (default; adjust with `--seq-len`).
-
-### Memory Usage
-
-| GPU | Config | Batch | Seq | VRAM |
-| --- | --- | --- | --- | --- |
-| T4 | FP16 + GradAccum | 8 | 1024 | ~7.5 GB |
-| L4 | BF16 + GradAccum | 16 | 2048 | ~11 GB |
-| A100 | BF16 | 32 | 2048 | ~18 GB |
-
-### Validation Checkpoints
-
-After warmup (20% of steps), monitor:
-1. **Validation loss on Stage 0 (TinyStories):** Should drop within ~0.15 nats of FP32 baseline.
-2. **Perplexity gain from $K=1$ to $K=4$:** Should show 5–15% improvement on Stage 2 reasoning tasks.
-3. **Early halt KL threshold:** Tune `--kl-halt-threshold` during inference to trade latency vs. quality.
-
-## References
-
-- **SpikingBrain** (`arXiv:2509.05276`): Leak-free IF folding and Key-Tied GLA.
-- **SDLLM** (`arXiv:2604.16475`): Symmetric clipping for spike quantization.
-- **Recurrent Depth** (`arXiv:2502.05171`): Prelude–Core–Coda and per-tick state.
-- **GLA (Yang et al., ICML 2024)**: Key-tied forget gate and O(1) sequence memory.
-- **llm.c** (Karpathy): Data pipeline and C inference blueprint.
-
-## Future Work
-
-1. **Stage 1 & 2 Training:** FineWeb-Edu (1.5B tokens) + Cosmopedia (reasoning).
-2. **C/AVX2 Inference:** Pure-C `infer_spiking_gla.c` with SIMD spike folding.
-3. **Distributed Training:** Multi-GPU via PyTorch DDP (not needed for 48M model on single GPU, but valuable for larger depths).
-4. **Quantized Checkpoints:** INT8 weights post-training, reduce 48.3 MB to ~12 MB.
-
----
-
-**Author:** Spiking GLA Team  
-**License:** MIT  
-**Last Updated:** 2026-11-27
+CPU development uses explicit small `--smoke` runs; they do not establish GPU
+parity or model generalization. CUDA-only tests skip on a CPU host. Optional real
+checkpoint regression skips if the rejected weights are absent.

@@ -1,0 +1,43 @@
+{
+  "torch": "2.10.0+cpu",
+  "threads": 1,
+  "device": "cpu",
+  "checkpoints": [
+    {
+      "model": {
+        "path": "A:\\lolapop\\src\\models\\lolapop_checkpoints\\model_900.pt",
+        "vocab_size": 50304,
+        "d_model": 512,
+        "d_ff": 1408,
+        "num_heads": 8,
+        "if_k": 0.5,
+        "parameters": 46144000,
+        "cpu_projection": "per-row fp32 bmm before IF quantization",
+        "bare_weights": true,
+        "config_source": "shapes + current source defaults"
+      },
+      "token_ids": [
+        7454,
+        2402,
+        257,
+        640,
+        11,
+        612,
+        373,
+        257,
+        1310,
+        2576,
+        3706,
+        20037,
+        13,
+        1375,
+        373,
+        845
+      ],
+      "elapsed_seconds": 1.101525500000207,
+      "state_bytes": 1835016,
+      "text": "Once upon a time, there was a little girl named Lily. She was very",
+      "unmapped_token_ids": []
+    }
+  ]
+}
