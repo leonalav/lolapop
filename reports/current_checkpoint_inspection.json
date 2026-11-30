@@ -1,0 +1,836 @@
+{
+  "inspected_at_utc": "2026-11-30T02:49:37.026169+00:00",
+  "torch": "2.10.0+cpu",
+  "device": "cpu",
+  "threads": 1,
+  "stories_per_split": 8,
+  "max_tokens_per_story": 128,
+  "diagnostic_only": true,
+  "training_provenance": "Unknown. Public train rows 0-7 are candidates only; these weights save no training data or configuration.",
+  "sources": {
+    "train": {
+      "path": "data\\checkpoint_audit\\train_8.jsonl",
+      "sha256": "9fe592e6a537cc86658b4a77c78e4fdab5a569effe03eb3d10b90a4cff8eef87"
+    },
+    "validation": {
+      "path": "data\\checkpoint_audit\\validation_8.jsonl",
+      "sha256": "424550986699edc357c431d25e5cc9a56d586f3d0d21b76c774338c0a413f160"
+    }
+  },
+  "overlap": {
+    "train_unique": 8,
+    "heldout_unique": 8,
+    "exact_token_overlap": 0,
+    "limitation": "Exact matching of supplied, possibly truncated records only; not a complete contamination audit."
+  },
+  "checkpoints": [
+    {
+      "model": {
+        "path": "A:\\lolapop\\src\\models\\lolapop_checkpoints\\model_600.pt",
+        "vocab_size": 50304,
+        "d_model": 512,
+        "d_ff": 1408,
+        "num_heads": 8,
+        "if_k": 0.5,
+        "parameters": 46144000,
+        "cpu_projection": "per-row fp32 bmm before IF quantization",
+        "bare_weights": true,
+        "config_source": "shapes + current source defaults"
+      },
+      "bytes": 184597816,
+      "sha256": "77ca6f30ce3170a7c39965ce715b94a85bf3209d771e62bff7240d9482b81465",
+      "tensor_sha256": "8bb2a62771e20642edb41edf4cd51ea5c2c080ddd6a37d9d57f1d5da4b6cc67a",
+      "historical_sha256": null,
+      "file_hash_matches_historical": false,
+      "tensor_count": 55,
+      "nonfinite_values": 0,
+      "dtypes": [
+        "torch.float32"
+      ],
+      "sweep": [
+        {
+          "K": 1,
+          "train_ce": 1.74877923941957,
+          "validation_ce": 3.183333086312302,
+          "gap_nats": 1.434553846892732,
+          "train": {
+            "objective": "next",
+            "K": 1,
+            "halt": "none",
+            "halt_threshold": null,
+            "real": {
+              "tokens": 1016,
+              "cross_entropy": 1.74877923941957,
+              "perplexity": 5.747581970075236
+            },
+            "padding": {
+              "tokens": 0,
+              "cross_entropy": null,
+              "perplexity": null
+            },
+            "all": {
+              "tokens": 1016,
+              "cross_entropy": 1.74877923941957,
+              "perplexity": 5.747581970075236
+            },
+            "example_cross_entropies": [
+              1.8207744527351493,
+              1.8425053911545777,
+              1.8450334477641686,
+              1.776266700363586,
+              1.860595282202946,
+              1.5514649207718436,
+              1.6456253950265933,
+              1.6479683253376958
+            ],
+            "mean_ticks": 1.0,
+            "work_tokens": 1016,
+            "work_metrics_include_padding": true,
+            "elapsed_seconds": 6.509852799999976,
+            "tokens_per_second": 156.07111730698483,
+            "state_bytes": 655368
+          },
+          "validation": {
+            "objective": "next",
+            "K": 1,
+            "halt": "none",
+            "halt_threshold": null,
+            "real": {
+              "tokens": 970,
+              "cross_entropy": 3.183333086312302,
+              "perplexity": 24.127037178987518
+            },
+            "padding": {
+              "tokens": 0,
+              "cross_entropy": null,
+              "perplexity": null
+            },
+            "all": {
+              "tokens": 970,
+              "cross_entropy": 3.183333086312302,
+              "perplexity": 24.127037178987518
+            },
+            "example_cross_entropies": [
+              3.8922354306157585,
+              4.31023514351219,
+              2.6497529708408187,
+              3.2407175321929436,
+              3.4480112159824525,
+              2.580992016837727,
+              2.8605900490977323,
+              2.7408981096704386
+            ],
+            "mean_ticks": 1.0,
+            "work_tokens": 970,
+            "work_metrics_include_padding": true,
+            "elapsed_seconds": 6.337581600000021,
+            "tokens_per_second": 153.05522851177122,
+            "state_bytes": 655368
+          }
+        },
+        {
+          "K": 4,
+          "train_ce": 1.4782098139987756,
+          "validation_ce": 3.262484798411006,
+          "gap_nats": 1.7842749844122303,
+          "train": {
+            "objective": "next",
+            "K": 4,
+            "halt": "none",
+            "halt_threshold": null,
+            "real": {
+              "tokens": 1016,
+              "cross_entropy": 1.4782098139987756,
+              "perplexity": 4.385088526039336
+            },
+            "padding": {
+              "tokens": 0,
+              "cross_entropy": null,
+              "perplexity": null
+            },
+            "all": {
+              "tokens": 1016,
+              "cross_entropy": 1.4782098139987756,
+              "perplexity": 4.385088526039336
+            },
+            "example_cross_entropies": [
+              1.4886963247563543,
+              1.5218080061320105,
+              1.5803738212209253,
+              1.3888516037447165,
+              1.6612671920383444,
+              1.2448801624640917,
+              1.5501489027180548,
+              1.389652498915707
+            ],
+            "mean_ticks": 4.0,
+            "work_tokens": 1016,
+            "work_metrics_include_padding": true,
+            "elapsed_seconds": 13.033839700000044,
+            "tokens_per_second": 77.95093567093637,
+            "state_bytes": 1835016
+          },
+          "validation": {
+            "objective": "next",
+            "K": 4,
+            "halt": "none",
+            "halt_threshold": null,
+            "real": {
+              "tokens": 970,
+              "cross_entropy": 3.262484798411006,
+              "perplexity": 26.11434547549382
+            },
+            "padding": {
+              "tokens": 0,
+              "cross_entropy": null,
+              "perplexity": null
+            },
+            "all": {
+              "tokens": 970,
+              "cross_entropy": 3.262484798411006,
+              "perplexity": 26.11434547549382
+            },
+            "example_cross_entropies": [
+              3.970435846417303,
+              4.7737889354704794,
+              2.648079670509635,
+              3.2177675609118452,
+              3.3740530136599585,
+              2.643802892870002,
+              2.9080499605789933,
+              2.820323721108331
+            ],
+            "mean_ticks": 4.0,
+            "work_tokens": 970,
+            "work_metrics_include_padding": true,
+            "elapsed_seconds": 12.251096899999993,
+            "tokens_per_second": 79.17658377185806,
+            "state_bytes": 1835016
+          }
+        }
+      ],
+      "verification": [
+        {
+          "K": 1,
+          "max_logit_error": 4.76837158203125e-06,
+          "causality_error": 0.0,
+          "greedy_repeat_and_batch_equal": true,
+          "constant_state_bytes": 1310736
+        },
+        {
+          "K": 4,
+          "max_logit_error": 5.245208740234375e-06,
+          "causality_error": 0.0,
+          "greedy_repeat_and_batch_equal": true,
+          "constant_state_bytes": 3670032
+        }
+      ]
+    },
+    {
+      "model": {
+        "path": "A:\\lolapop\\src\\models\\lolapop_checkpoints\\model_700.pt",
+        "vocab_size": 50304,
+        "d_model": 512,
+        "d_ff": 1408,
+        "num_heads": 8,
+        "if_k": 0.5,
+        "parameters": 46144000,
+        "cpu_projection": "per-row fp32 bmm before IF quantization",
+        "bare_weights": true,
+        "config_source": "shapes + current source defaults"
+      },
+      "bytes": 184597816,
+      "sha256": "925079284fd4f2bcb9d951c1b2336c9ce0e936da6ca10d3f205b48402c09f366",
+      "tensor_sha256": "b31445fa5bc717f65a74b893139ede20c3bfac84a5044e4d8459567d5f4c79db",
+      "historical_sha256": "cd752766d932e5bb51bf5d9cd32882e3c742f773cca81fbd9087a0c56698c1b9",
+      "file_hash_matches_historical": false,
+      "tensor_count": 55,
+      "nonfinite_values": 0,
+      "dtypes": [
+        "torch.float32"
+      ],
+      "sweep": [
+        {
+          "K": 1,
+          "train_ce": 1.3728547587468094,
+          "validation_ce": 3.2691112146764145,
+          "gap_nats": 1.8962564559296051,
+          "train": {
+            "objective": "next",
+            "K": 1,
+            "halt": "none",
+            "halt_threshold": null,
+            "real": {
+              "tokens": 1016,
+              "cross_entropy": 1.3728547587468094,
+              "perplexity": 3.946601223421014
+            },
+            "padding": {
+              "tokens": 0,
+              "cross_entropy": null,
+              "perplexity": null
+            },
+            "all": {
+              "tokens": 1016,
+              "cross_entropy": 1.3728547587468094,
+              "perplexity": 3.946601223421014
+            },
+            "example_cross_entropies": [
+              1.179160660497824,
+              1.3754104013957165,
+              1.2781663938199983,
+              1.6885385264758952,
+              1.7737391685409742,
+              1.1982227580371592,
+              1.3467364573427734,
+              1.1428637038641352
+            ],
+            "mean_ticks": 1.0,
+            "work_tokens": 1016,
+            "work_metrics_include_padding": true,
+            "elapsed_seconds": 6.607640599999968,
+            "tokens_per_second": 153.7613895041454,
+            "state_bytes": 655368
+          },
+          "validation": {
+            "objective": "next",
+            "K": 1,
+            "halt": "none",
+            "halt_threshold": null,
+            "real": {
+              "tokens": 970,
+              "cross_entropy": 3.2691112146764145,
+              "perplexity": 26.287964600116766
+            },
+            "padding": {
+              "tokens": 0,
+              "cross_entropy": null,
+              "perplexity": null
+            },
+            "all": {
+              "tokens": 970,
+              "cross_entropy": 3.2691112146764145,
+              "perplexity": 26.287964600116766
+            },
+            "example_cross_entropies": [
+              4.162022313222369,
+              4.242132834366231,
+              2.6875420996628696,
+              3.4854924672931307,
+              3.716745884013344,
+              2.616272706957809,
+              2.8639815247161167,
+              2.702116505550422
+            ],
+            "mean_ticks": 1.0,
+            "work_tokens": 970,
+            "work_metrics_include_padding": true,
+            "elapsed_seconds": 6.034910400000058,
+            "tokens_per_second": 160.73146670081312,
+            "state_bytes": 655368
+          }
+        },
+        {
+          "K": 4,
+          "train_ce": 1.0545203916606867,
+          "validation_ce": 3.3283426097561946,
+          "gap_nats": 2.273822218095508,
+          "train": {
+            "objective": "next",
+            "K": 4,
+            "halt": "none",
+            "halt_threshold": null,
+            "real": {
+              "tokens": 1016,
+              "cross_entropy": 1.0545203916606867,
+              "perplexity": 2.8705980609262687
+            },
+            "padding": {
+              "tokens": 0,
+              "cross_entropy": null,
+              "perplexity": null
+            },
+            "all": {
+              "tokens": 1016,
+              "cross_entropy": 1.0545203916606867,
+              "perplexity": 2.8705980609262687
+            },
+            "example_cross_entropies": [
+              0.9632955325976396,
+              1.0048456707199087,
+              1.0158874385822454,
+              1.240241683312251,
+              1.3602832191632686,
+              0.6982016114926646,
+              1.1068409373492183,
+              1.0465670400682983
+            ],
+            "mean_ticks": 4.0,
+            "work_tokens": 1016,
+            "work_metrics_include_padding": true,
+            "elapsed_seconds": 12.352662200000054,
+            "tokens_per_second": 82.24947655413062,
+            "state_bytes": 1835016
+          },
+          "validation": {
+            "objective": "next",
+            "K": 4,
+            "halt": "none",
+            "halt_threshold": null,
+            "real": {
+              "tokens": 970,
+              "cross_entropy": 3.3283426097561946,
+              "perplexity": 27.892075319586823
+            },
+            "padding": {
+              "tokens": 0,
+              "cross_entropy": null,
+              "perplexity": null
+            },
+            "all": {
+              "tokens": 970,
+              "cross_entropy": 3.3283426097561946,
+              "perplexity": 27.892075319586823
+            },
+            "example_cross_entropies": [
+              4.1966665587136465,
+              4.5589118410138125,
+              2.653775257851693,
+              3.513810962016807,
+              3.66353921933266,
+              2.7819916614397533,
+              2.8076021728383362,
+              2.7649542414731076
+            ],
+            "mean_ticks": 4.0,
+            "work_tokens": 970,
+            "work_metrics_include_padding": true,
+            "elapsed_seconds": 11.963838799999962,
+            "tokens_per_second": 81.07765544283353,
+            "state_bytes": 1835016
+          }
+        }
+      ],
+      "verification": [
+        {
+          "K": 1,
+          "max_logit_error": 4.291534423828125e-06,
+          "causality_error": 0.0,
+          "greedy_repeat_and_batch_equal": true,
+          "constant_state_bytes": 1310736
+        },
+        {
+          "K": 4,
+          "max_logit_error": 4.291534423828125e-06,
+          "causality_error": 0.0,
+          "greedy_repeat_and_batch_equal": true,
+          "constant_state_bytes": 3670032
+        }
+      ]
+    },
+    {
+      "model": {
+        "path": "A:\\lolapop\\src\\models\\lolapop_checkpoints\\model_750.pt",
+        "vocab_size": 50304,
+        "d_model": 512,
+        "d_ff": 1408,
+        "num_heads": 8,
+        "if_k": 0.5,
+        "parameters": 46144000,
+        "cpu_projection": "per-row fp32 bmm before IF quantization",
+        "bare_weights": true,
+        "config_source": "shapes + current source defaults"
+      },
+      "bytes": 184597816,
+      "sha256": "ad5e6c009381a44412434205d8c1b1968b1b826bdc9b24a127fedd8100669a46",
+      "tensor_sha256": "086fa59058b5f3ba2b8b3455aeb26bab878a2d4417f6afcbaadf7779848d9f3b",
+      "historical_sha256": "650c91834394d86704c062f347f7639ea74cf87893ead1a75d0c5bed89256e40",
+      "file_hash_matches_historical": false,
+      "tensor_count": 55,
+      "nonfinite_values": 0,
+      "dtypes": [
+        "torch.float32"
+      ],
+      "sweep": [
+        {
+          "K": 1,
+          "train_ce": 1.1369602642202596,
+          "validation_ce": 3.456436018452748,
+          "gap_nats": 2.319475754232488,
+          "train": {
+            "objective": "next",
+            "K": 1,
+            "halt": "none",
+            "halt_threshold": null,
+            "real": {
+              "tokens": 1016,
+              "cross_entropy": 1.1369602642202596,
+              "perplexity": 3.117278246545517
+            },
+            "padding": {
+              "tokens": 0,
+              "cross_entropy": null,
+              "perplexity": null
+            },
+            "all": {
+              "tokens": 1016,
+              "cross_entropy": 1.1369602642202596,
+              "perplexity": 3.117278246545517
+            },
+            "example_cross_entropies": [
+              1.1996566215291706,
+              1.3030204175944866,
+              1.2479445529296374,
+              1.0636127283054178,
+              0.9976973141205321,
+              1.1911473547866547,
+              1.1051860498003185,
+              0.9874170746958602
+            ],
+            "mean_ticks": 1.0,
+            "work_tokens": 1016,
+            "work_metrics_include_padding": true,
+            "elapsed_seconds": 6.432765800000084,
+            "tokens_per_second": 157.94139435326352,
+            "state_bytes": 655368
+          },
+          "validation": {
+            "objective": "next",
+            "K": 1,
+            "halt": "none",
+            "halt_threshold": null,
+            "real": {
+              "tokens": 970,
+              "cross_entropy": 3.456436018452748,
+              "perplexity": 31.70378322668961
+            },
+            "padding": {
+              "tokens": 0,
+              "cross_entropy": null,
+              "perplexity": null
+            },
+            "all": {
+              "tokens": 970,
+              "cross_entropy": 3.456436018452748,
+              "perplexity": 31.70378322668961
+            },
+            "example_cross_entropies": [
+              4.412825670920062,
+              4.562181314735354,
+              2.848830813984295,
+              3.6920707571328486,
+              3.915816840553,
+              2.7829347253991585,
+              2.9132668224028606,
+              2.8699700529943772
+            ],
+            "mean_ticks": 1.0,
+            "work_tokens": 970,
+            "work_metrics_include_padding": true,
+            "elapsed_seconds": 6.104360100000008,
+            "tokens_per_second": 158.90281439982525,
+            "state_bytes": 655368
+          }
+        },
+        {
+          "K": 4,
+          "train_ce": 0.7262563658921175,
+          "validation_ce": 3.512610527230572,
+          "gap_nats": 2.786354161338455,
+          "train": {
+            "objective": "next",
+            "K": 4,
+            "halt": "none",
+            "halt_threshold": null,
+            "real": {
+              "tokens": 1016,
+              "cross_entropy": 0.7262563658921175,
+              "perplexity": 2.0673267879223545
+            },
+            "padding": {
+              "tokens": 0,
+              "cross_entropy": null,
+              "perplexity": null
+            },
+            "all": {
+              "tokens": 1016,
+              "cross_entropy": 0.7262563658921175,
+              "perplexity": 2.0673267879223545
+            },
+            "example_cross_entropies": [
+              0.8030132212113281,
+              0.8493499774918947,
+              0.8585301370767411,
+              0.6757408799896911,
+              0.569356768296465,
+              0.7955939373669241,
+              0.602039291506668,
+              0.6564267141972283
+            ],
+            "mean_ticks": 4.0,
+            "work_tokens": 1016,
+            "work_metrics_include_padding": true,
+            "elapsed_seconds": 12.255047199999922,
+            "tokens_per_second": 82.90461745426867,
+            "state_bytes": 1835016
+          },
+          "validation": {
+            "objective": "next",
+            "K": 4,
+            "halt": "none",
+            "halt_threshold": null,
+            "real": {
+              "tokens": 970,
+              "cross_entropy": 3.512610527230572,
+              "perplexity": 33.53569946955559
+            },
+            "padding": {
+              "tokens": 0,
+              "cross_entropy": null,
+              "perplexity": null
+            },
+            "all": {
+              "tokens": 970,
+              "cross_entropy": 3.512610527230572,
+              "perplexity": 33.53569946955559
+            },
+            "example_cross_entropies": [
+              4.389383694569758,
+              4.8863130021470464,
+              2.9752258496543695,
+              3.7007536501978895,
+              3.707829625913864,
+              2.9809135813809156,
+              2.8006757844301804,
+              2.977360412996243
+            ],
+            "mean_ticks": 4.0,
+            "work_tokens": 970,
+            "work_metrics_include_padding": true,
+            "elapsed_seconds": 11.138791800000035,
+            "tokens_per_second": 87.08305329847326,
+            "state_bytes": 1835016
+          }
+        }
+      ],
+      "verification": [
+        {
+          "K": 1,
+          "max_logit_error": 4.291534423828125e-06,
+          "causality_error": 0.0,
+          "greedy_repeat_and_batch_equal": true,
+          "constant_state_bytes": 1310736
+        },
+        {
+          "K": 4,
+          "max_logit_error": 5.245208740234375e-06,
+          "causality_error": 0.0,
+          "greedy_repeat_and_batch_equal": true,
+          "constant_state_bytes": 3670032
+        }
+      ]
+    },
+    {
+      "model": {
+        "path": "A:\\lolapop\\src\\models\\lolapop_checkpoints\\model_800.pt",
+        "vocab_size": 50304,
+        "d_model": 512,
+        "d_ff": 1408,
+        "num_heads": 8,
+        "if_k": 0.5,
+        "parameters": 46144000,
+        "cpu_projection": "per-row fp32 bmm before IF quantization",
+        "bare_weights": true,
+        "config_source": "shapes + current source defaults"
+      },
+      "bytes": 184597816,
+      "sha256": "89375d50840821980b9f46ef9888eca371fc0bba7bdd5a880a6c0478ba378eae",
+      "tensor_sha256": "618d992db785f2afeebc878ed34fae0310e5c89e072355abf0dfaa2063938ab6",
+      "historical_sha256": "df322b7e4e3a922636e39a2abf53d50612f3bc0f2f9a1e4c101060ea7d7f972e",
+      "file_hash_matches_historical": false,
+      "tensor_count": 55,
+      "nonfinite_values": 0,
+      "dtypes": [
+        "torch.float32"
+      ],
+      "sweep": [
+        {
+          "K": 1,
+          "train_ce": 0.9983393780814769,
+          "validation_ce": 3.518036325519545,
+          "gap_nats": 2.519696947438068,
+          "train": {
+            "objective": "next",
+            "K": 1,
+            "halt": "none",
+            "halt_threshold": null,
+            "real": {
+              "tokens": 1016,
+              "cross_entropy": 0.9983393780814769,
+              "perplexity": 2.7137715360556847
+            },
+            "padding": {
+              "tokens": 0,
+              "cross_entropy": null,
+              "perplexity": null
+            },
+            "all": {
+              "tokens": 1016,
+              "cross_entropy": 0.9983393780814769,
+              "perplexity": 2.7137715360556847
+            },
+            "example_cross_entropies": [
+              1.0365953677701472,
+              0.9559644922238498,
+              0.8549049304954993,
+              1.179884345743344,
+              1.2652298056656417,
+              0.8288512629967625,
+              1.022998513477991,
+              0.8422863062785794
+            ],
+            "mean_ticks": 1.0,
+            "work_tokens": 1016,
+            "work_metrics_include_padding": true,
+            "elapsed_seconds": 6.528630700000008,
+            "tokens_per_second": 155.62221952606367,
+            "state_bytes": 655368
+          },
+          "validation": {
+            "objective": "next",
+            "K": 1,
+            "halt": "none",
+            "halt_threshold": null,
+            "real": {
+              "tokens": 970,
+              "cross_entropy": 3.518036325519545,
+              "perplexity": 33.71815193789662
+            },
+            "padding": {
+              "tokens": 0,
+              "cross_entropy": null,
+              "perplexity": null
+            },
+            "all": {
+              "tokens": 970,
+              "cross_entropy": 3.518036325519545,
+              "perplexity": 33.71815193789662
+            },
+            "example_cross_entropies": [
+              4.676758984419989,
+              4.6974536325246525,
+              2.8198161016730086,
+              3.6187411798655806,
+              3.9652380452196407,
+              2.7549912980302764,
+              2.9917450640640473,
+              3.039241119693185
+            ],
+            "mean_ticks": 1.0,
+            "work_tokens": 970,
+            "work_metrics_include_padding": true,
+            "elapsed_seconds": 5.8803106999999954,
+            "tokens_per_second": 164.9572700299664,
+            "state_bytes": 655368
+          }
+        },
+        {
+          "K": 4,
+          "train_ce": 0.6382922064557978,
+          "validation_ce": 3.5705675970255,
+          "gap_nats": 2.9322753905697025,
+          "train": {
+            "objective": "next",
+            "K": 4,
+            "halt": "none",
+            "halt_threshold": null,
+            "real": {
+              "tokens": 1016,
+              "cross_entropy": 0.6382922064557978,
+              "perplexity": 1.893244845527875
+            },
+            "padding": {
+              "tokens": 0,
+              "cross_entropy": null,
+              "perplexity": null
+            },
+            "all": {
+              "tokens": 1016,
+              "cross_entropy": 0.6382922064557978,
+              "perplexity": 1.893244845527875
+            },
+            "example_cross_entropies": [
+              0.5780259675294066,
+              0.6664971289033341,
+              0.6303434812077506,
+              0.6593527303851396,
+              0.6701359502037558,
+              0.6490333934027407,
+              0.6947654370710588,
+              0.5581835629431956
+            ],
+            "mean_ticks": 4.0,
+            "work_tokens": 1016,
+            "work_metrics_include_padding": true,
+            "elapsed_seconds": 13.505789800000002,
+            "tokens_per_second": 75.2269963508539,
+            "state_bytes": 1835016
+          },
+          "validation": {
+            "objective": "next",
+            "K": 4,
+            "halt": "none",
+            "halt_threshold": null,
+            "real": {
+              "tokens": 970,
+              "cross_entropy": 3.5705675970255,
+              "perplexity": 35.53675798646601
+            },
+            "padding": {
+              "tokens": 0,
+              "cross_entropy": null,
+              "perplexity": null
+            },
+            "all": {
+              "tokens": 970,
+              "cross_entropy": 3.5705675970255,
+              "perplexity": 35.53675798646601
+            },
+            "example_cross_entropies": [
+              4.850057286687517,
+              4.911491689522472,
+              2.793726104738807,
+              3.7177446445678894,
+              3.7859163656725374,
+              2.8259560662552285,
+              2.906436835371662,
+              3.23664899381665
+            ],
+            "mean_ticks": 4.0,
+            "work_tokens": 970,
+            "work_metrics_include_padding": true,
+            "elapsed_seconds": 14.469848999999954,
+            "tokens_per_second": 67.03594488097306,
+            "state_bytes": 1835016
+          }
+        }
+      ],
+      "verification": [
+        {
+          "K": 1,
+          "max_logit_error": 4.76837158203125e-06,
+          "causality_error": 0.0,
+          "greedy_repeat_and_batch_equal": true,
+          "constant_state_bytes": 1310736
+        },
+        {
+          "K": 4,
+          "max_logit_error": 5.245208740234375e-06,
+          "causality_error": 0.0,
+          "greedy_repeat_and_batch_equal": true,
+          "constant_state_bytes": 3670032
+        }
+      ]
+    }
+  ]
+}
