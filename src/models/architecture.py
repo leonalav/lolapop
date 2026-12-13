@@ -45,12 +45,17 @@ class RMSNorm(nn.Module):
 class SwiGLUFFN(nn.Module):
     """SwiGLU feed-forward network: (x @ W_up) * swish(x @ W_gate) @ W_down."""
     
-    def __init__(self, d_model: int, d_ff: int, bias: bool = False):
+    def __init__(self, d_model: int, d_ff: int, bias: bool = False,
+                 init_std: Optional[float] = None, out_init_std: Optional[float] = None):
         super().__init__()
         # Using IF-quantized linear layers.
         self.up = create_if_linear_layer(d_model, d_ff, bias=bias)
         self.gate = create_if_linear_layer(d_model, d_ff, bias=bias)
         self.down = create_if_linear_layer(d_ff, d_model, bias=bias)
+        if init_std is not None:  # Legacy keeps N(0, 0.01) from AdaptiveIFLinear.
+            nn.init.normal_(self.up.weight, std=init_std)
+            nn.init.normal_(self.gate.weight, std=init_std)
+            nn.init.normal_(self.down.weight, std=out_init_std or init_std)
     
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
@@ -73,13 +78,17 @@ class CoreBlock(nn.Module):
       3. RMSNorm + SwiGLU FFN.
     """
     
-    def __init__(self, d_model: int, d_ff: int, num_heads: int = 8):
+    def __init__(self, d_model: int, d_ff: int, num_heads: int = 8, attn_style: str = 'legacy',
+                 out_init_std: Optional[float] = None):
         super().__init__()
         self.attn_norm = RMSNorm(d_model)
-        self.attn = create_gla_head(d_model, num_heads=num_heads)
+        self.attn = create_gla_head(d_model, num_heads=num_heads, style=attn_style,
+                                    out_init_std=out_init_std)
         
         self.ffn_norm = RMSNorm(d_model)
-        self.ffn = SwiGLUFFN(d_model, d_ff, bias=False)
+        modern = attn_style != 'legacy'
+        self.ffn = SwiGLUFFN(d_model, d_ff, bias=False, init_std=.02 if modern else None,
+                             out_init_std=out_init_std if modern else None)
     
     def forward(
         self,
@@ -115,12 +124,13 @@ class CoreBlock(nn.Module):
 class PreludeBlock(nn.Module):
     """Prelude: 2 layers mapping token embedding to initial latent."""
     
-    def __init__(self, d_model: int, d_ff: int, num_heads: int = 8):
+    def __init__(self, d_model: int, d_ff: int, num_heads: int = 8, attn_style: str = 'legacy',
+                 out_init_std: Optional[float] = None):
         super().__init__()
         # Two blocks: attention + FFN each.
         self.layers = nn.ModuleList([
-            CoreBlock(d_model, d_ff, num_heads=num_heads),
-            CoreBlock(d_model, d_ff, num_heads=num_heads),
+            CoreBlock(d_model, d_ff, num_heads=num_heads, attn_style=attn_style, out_init_std=out_init_std),
+            CoreBlock(d_model, d_ff, num_heads=num_heads, attn_style=attn_style, out_init_std=out_init_std),
         ])
     
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, List[torch.Tensor]]:
@@ -149,14 +159,15 @@ class CodaBlock(nn.Module):
     Uses tied embeddings: lm_head is shared with model.embeddings.weight.
     """
     
-    def __init__(self, d_model: int, d_ff: int, vocab_size: int, embedding_weight=None):
+    def __init__(self, d_model: int, d_ff: int, vocab_size: int, embedding_weight=None,
+                 init_std: Optional[float] = None, out_init_std: Optional[float] = None):
         super().__init__()
         # Two feed-forward blocks (no GLA, no recurrent state).
         self.norm1 = RMSNorm(d_model)
-        self.ffn1 = SwiGLUFFN(d_model, d_ff, bias=False)
+        self.ffn1 = SwiGLUFFN(d_model, d_ff, bias=False, init_std=init_std, out_init_std=out_init_std)
         
         self.norm2 = RMSNorm(d_model)
-        self.ffn2 = SwiGLUFFN(d_model, d_ff, bias=False)
+        self.ffn2 = SwiGLUFFN(d_model, d_ff, bias=False, init_std=init_std, out_init_std=out_init_std)
         
         # Final norm before head projection (crucial for initialization stability).
         self.final_norm = RMSNorm(d_model)
@@ -224,8 +235,12 @@ class SpikingGLATransformer(nn.Module):
         d_ff: int = 1408,
         num_heads: int = 8,
         device: str = "cpu",
+        attn_style: str = "legacy",
     ):
+        """attn_style='legacy' reproduces the original key-tied model (and its checkpoints);
+        'gla' uses the decoupled-gate attention and GPT-2-style residual init (see KeyTiedGLA)."""
         super().__init__()
+        self.attn_style = attn_style
         self.vocab_size = vocab_size
         self.d_model = d_model
         self.d_ff = d_ff
@@ -237,16 +252,20 @@ class SpikingGLATransformer(nn.Module):
         nn.init.normal_(self.embeddings.weight, std=0.02)
         
         # Prelude: 2 layers (no recurrent state).
-        self.prelude = PreludeBlock(d_model, d_ff, num_heads=num_heads)
+        # Residual-branch output projections scaled by 1/sqrt(2 * residual layers) (GPT-2).
+        out_std = .02 / math.sqrt(2 * 7) if attn_style != 'legacy' else None
+        self.prelude = PreludeBlock(d_model, d_ff, num_heads=num_heads, attn_style=attn_style,
+                                    out_init_std=out_std)
         
         # Core: 3 shared layers, each maintains per-tick GLA state.
         self.core_layers = nn.ModuleList([
-            CoreBlock(d_model, d_ff, num_heads=num_heads)
+            CoreBlock(d_model, d_ff, num_heads=num_heads, attn_style=attn_style, out_init_std=out_std)
             for _ in range(3)
         ])
         
         # Coda: 2 feed-forward layers + tied LM head (no GLA, no recurrent state).
-        self.coda = CodaBlock(d_model, d_ff, vocab_size, embedding_weight=self.embeddings.weight)
+        self.coda = CodaBlock(d_model, d_ff, vocab_size, embedding_weight=self.embeddings.weight,
+                              init_std=.02 if attn_style != 'legacy' else None, out_init_std=out_std)
         
         self.to(device)
     

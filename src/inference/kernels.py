@@ -26,6 +26,29 @@ def _scan(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     return output, state
 
 
+@torch.jit.script
+def _scan_decay(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor,
+                state: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    batch, length, heads, width = q.shape
+    output = torch.empty_like(v)
+    for t in range(length):
+        kv = k[:, t].unsqueeze(-1) * v[:, t].unsqueeze(-2)
+        state = state * g[:, t].exp().unsqueeze(-1) + kv
+        output[:, t] = torch.matmul(q[:, t].unsqueeze(-2), state).squeeze(-2)
+    return output, state
+
+
+def chunked_gla_decay(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor,
+                      initial_state: Optional[torch.Tensor] = None,
+                      output_final_state: bool = True):
+    """Decoupled-gate scan (attn_style='gla'): g is the natural-log decay per key dim."""
+    if initial_state is None:
+        initial_state = torch.zeros(q.shape[0], q.shape[2], q.shape[3], v.shape[3],
+                                    dtype=torch.float32, device=q.device)
+    out, final = _scan_decay(q.float(), k.float(), v.float(), g.float(), initial_state.float())
+    return out, final if output_final_state else None
+
+
 def chunked_gla(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
                 initial_state: Optional[torch.Tensor] = None,
                 output_final_state: bool = True):

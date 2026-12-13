@@ -46,6 +46,11 @@ class TrainConfig:
     device: str = 'cuda'
     backend: str = 'fla'
     precision: str = 'fp32'
+    # New fields default to the legacy behavior so old checkpoints resume unchanged.
+    attn_style: str = 'legacy'
+    quantize: bool = True
+    no_decay_1d: bool = False
+    compile: bool = False
 
     def __post_init__(self):
         for key in ('vocab_size', 'd_model', 'd_ff', 'num_heads', 'seq_len', 'batch_size',
@@ -58,12 +63,16 @@ class TrainConfig:
             raise ValueError('lr/if_k must be positive; weight_decay nonnegative')
         if self.warmup_steps < 0 or self.head_chunk_size < 0:
             raise ValueError('warmup_steps and head_chunk_size must be nonnegative')
+        if self.attn_style not in ('legacy', 'gla'):
+            raise ValueError("attn_style must be 'legacy' or 'gla'")
         if self.fixed_K not in (1, 2, 3, 4) or self.depth_mode not in ('fixed', 'random'):
             raise ValueError('depth must be fixed or random with K in 1..4')
         if not 0 <= self.depth_warmup_fraction <= 1:
             raise ValueError('depth_warmup_fraction must be in [0,1]')
-        if self.precision != 'fp32':
-            raise ValueError('Only fp32 precision is validated; mixed precision requires GPU parity gates first')
+        if self.precision == 'fp16':
+            raise ValueError('fp16 is not supported; use bf16 (no loss scaling needed) or fp32')
+        if self.precision == 'bf16' and torch.device(self.device).type != 'cuda':
+            raise ValueError('bf16 autocast is only supported for CUDA training')
         if torch.device(self.device).type == 'cuda' and self.backend != 'fla':
             raise ValueError('CUDA training requires the FLA chunk backend')
         if torch.device(self.device).type == 'cpu' and (self.backend != 'reference' or self.precision != 'fp32'):
@@ -105,13 +114,30 @@ class Trainer:
         for module in self.model.modules():
             if isinstance(module, AdaptiveIFLinear):
                 module.k = config.if_k
+                module.quantize = config.quantize
         configure_gla_backend(self.model, backend=config.backend)
+        if config.compile:
+            # Fuse the elementwise-heavy parts (IF spike math, SwiGLU, RMSNorm). Attention
+            # stays eager: FLA's Triton kernels are already fused.
+            from src.models.architecture import RMSNorm, SwiGLUFFN
+            for module in self.model.modules():
+                if isinstance(module, (SwiGLUFFN, RMSNorm)):
+                    module.compile()
         self.train_loader, self.validation_loader = train_loader, validation_loader
         self.train_probe_loader = train_probe_loader
         if len(train_loader) == 0:
             raise ValueError('training loader is empty')
-        self.optimizer = torch.optim.AdamW(model.parameters(), lr=config.lr,
-                                           betas=(.9, .95), weight_decay=config.weight_decay)
+        if config.no_decay_1d:
+            # Norm scales and biases are not decayed toward zero (embeddings/matrices are).
+            decay = [p for p in model.parameters() if p.ndim >= 2]
+            no_decay = [p for p in model.parameters() if p.ndim < 2]
+            groups = [{'params': decay, 'weight_decay': config.weight_decay},
+                      {'params': no_decay, 'weight_decay': 0.}]
+        else:
+            groups = model.parameters()
+        self.optimizer = torch.optim.AdamW(groups, lr=config.lr, betas=(.9, .95),
+                                           weight_decay=config.weight_decay,
+                                           fused=self.device.type == 'cuda' or None)
         self.scaler = torch.amp.GradScaler('cuda', enabled=self.device.type == 'cuda' and config.precision == 'fp16')
         self.checkpoint_dir, self.log_dir = Path(checkpoint_dir), Path(log_dir)
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -283,7 +309,8 @@ class Trainer:
         state = torch.load(path, map_location=self.device, weights_only=True)
         if not weights_only:
             expected, actual = asdict(self.config), state.get('config', {})
-            differences = [key for key, value in expected.items() if actual.get(key) != value]
+            legacy = {'attn_style': 'legacy', 'quantize': True, 'no_decay_1d': False, 'compile': False}
+            differences = [key for key, value in expected.items() if actual.get(key, legacy.get(key)) != value]
             if differences:
                 raise ValueError('resume config/provenance mismatch: ' + ', '.join(differences) + '; use --init-weights for a new run')
         self.model.load_state_dict(state.get('model', state.get('model_state_dict', state)))
@@ -357,6 +384,12 @@ def main(argv=None):
     parser.add_argument('--backend', choices=('fla', 'reference'), default='fla')
     parser.add_argument('--precision', choices=('fp32', 'bf16', 'fp16'), default='fp32')
     parser.add_argument('--depth-mode', choices=('fixed', 'random'), default='random')
+    parser.add_argument('--attn-style', choices=('legacy', 'gla'), default='legacy',
+                        help="'gla' = decoupled forget gate + q scaling + head norm + std-0.02 init")
+    parser.add_argument('--no-quantize', dest='quantize', action='store_false',
+                        help='Full-precision FFN inputs (skip IF spike quantization)')
+    parser.add_argument('--no-decay-1d', action='store_true', help='No weight decay on norm scales/biases')
+    parser.add_argument('--compile', action='store_true', help='torch.compile the FFN/RMSNorm modules')
     args = parser.parse_args(argv)
     if args.resume and args.init_weights:
         parser.error('--resume and --init-weights are mutually exclusive')
@@ -387,10 +420,12 @@ def main(argv=None):
     from src.models.quantized_linear import AdaptiveIFLinear
     from src.models.training_gla import configure_gla_backend
     model = SpikingGLATransformer(vocab_size=config.vocab_size, d_model=config.d_model,
-                                  d_ff=config.d_ff, num_heads=config.num_heads, device=config.device)
+                                  d_ff=config.d_ff, num_heads=config.num_heads, device=config.device,
+                                  attn_style=config.attn_style)
     for module in model.modules():
         if isinstance(module, AdaptiveIFLinear):
             module.k = config.if_k
+            module.quantize = config.quantize
     configure_gla_backend(model, backend=config.backend)
     loaders = {}
     for name in ('train', 'validation', 'train_probe'):

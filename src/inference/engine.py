@@ -6,7 +6,7 @@ from typing import List
 import torch
 import torch.nn.functional as F
 
-from .kernels import chunked_gla
+from .kernels import chunked_gla, chunked_gla_decay
 from .sampling import sample
 
 
@@ -77,6 +77,12 @@ class InferenceEngine:
     def _block(self, layer, h, initial, state):
         x = layer.attn_norm(h + initial)
         a = layer.attn
+        if getattr(a, 'style', 'legacy') == 'gla':
+            q, k, v, g = a.project(x)
+            out, state = chunked_gla_decay(q, k, v, g, initial_state=state, output_final_state=True)
+            h = h + a.readout(out)
+            h = h + layer.ffn(layer.ffn_norm(h))
+            return h, state
         shape = (*x.shape[:2], a.num_heads, a.d_head)
         q, k, v = (p(x).reshape(shape) for p in (a.q_proj, a.k_proj, a.v_proj))
         out, state = chunked_gla(q, k, v, initial_state=state, output_final_state=True)

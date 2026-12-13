@@ -56,6 +56,8 @@ class AdaptiveIFLinear(nn.Module):
         self.d = d
         self.k = k
         self.v_th_min = v_th_min
+        # False = full-precision pass-through (pretrain in fp, add spikes later via QAT).
+        self.quantize = True
         
         # Standard linear weight and bias (FP32 kept during training for stability).
         self.weight = nn.Parameter(torch.randn(out_features, in_features) * 0.01)
@@ -73,6 +75,10 @@ class AdaptiveIFLinear(nn.Module):
             Output tensor of shape (..., out_features).
         """
         # Store original shape for reshaping at the end.
+        if not self.quantize:
+            return F.linear(x, self.weight, self.bias)
+        if torch.is_autocast_enabled(x.device.type):
+            return self._forward_folded(x)
         orig_shape = x.shape
         x_flat = x.view(-1, x.shape[-1])  # (batch*seq, in_features)
         
@@ -105,8 +111,40 @@ class AdaptiveIFLinear(nn.Module):
         # Reshape output to match input batch/seq dims.
         output_shape = orig_shape[:-1] + (self.out_features,)
         y = y.view(*output_shape)
-        
+
         return y
+
+    def _forward_folded(self, x: torch.Tensor) -> torch.Tensor:
+        """Mixed-precision IF: y = (W @ s_int) * V_th + b.
+
+        The spike decision (V_th, rounding, mask) is computed in fp32, so autocast
+        cannot move a value across a rounding boundary. s_int in {-4..4} is exact in
+        bf16/fp16, so the tensor-core GEMM only rounds W; V_th is applied in fp32
+        afterwards. Gradients equal the fp32 path: d/dx = W^T dy * (0.5 * mask + 0.5).
+        """
+        x32 = x.float()
+        v_th = (x32.abs().mean(dim=-1, keepdim=True) / self.k).clamp(min=self.v_th_min).detach()
+        scaled = x32 / v_th
+        spikes = _SpikeSTE.apply(scaled, torch.clamp(torch.round(scaled), -self.d, self.d),
+                                 (scaled.abs() <= self.d).to(scaled.dtype))
+        y = F.linear(spikes, self.weight).float() * v_th
+        if self.bias is not None:
+            y = y + self.bias
+        return y
+
+
+class _SpikeSTE(torch.autograd.Function):
+    """Forward: integer spikes. Backward: same 50/50 soft STE blend as AdaptiveIFQuantizeFunction."""
+
+    @staticmethod
+    def forward(ctx, scaled, spikes, in_range):
+        ctx.save_for_backward(in_range)
+        return spikes
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (in_range,) = ctx.saved_tensors
+        return grad_output * (0.5 * in_range + 0.5), None, None
 
 
 class AdaptiveIFQuantizeFunction(torch.autograd.Function):

@@ -38,6 +38,12 @@ class KeyTiedGLA(nn.Module):
         num_heads: int = 8,
         d_head: Optional[int] = None,
         bias: bool = False,
+        style: str = 'legacy',
+        gate_rank: int = 16,
+        gate_tau: float = 16.0,
+        half_life_range: Tuple[float, float] = (4.0, 512.0),
+        init_std: float = 0.02,
+        out_init_std: Optional[float] = None,
     ):
         """
         Args:
@@ -45,25 +51,81 @@ class KeyTiedGLA(nn.Module):
             num_heads: Number of attention heads.
             d_head: Dimension per head (defaults to d_model // num_heads).
             bias: Whether to use bias in linear projections.
+            style: 'legacy' keeps the original key-tied gate alpha = 1 - sigmoid(k),
+                unscaled query, no output norm and gain-0.01 init (bit-identical to
+                old checkpoints). 'gla' uses a separate low-rank forget gate
+                log(alpha) = logsigmoid(W_up W_down x + b) / tau with per-head
+                half-life initialization, 1/sqrt(d_head) query scaling, a per-head
+                RMSNorm on the readout and N(0, init_std) projections.
+            gate_rank, gate_tau: Low-rank gate width and temperature (GLA paper: 16, 16).
+            half_life_range: Initial forget-gate half-lives in tokens, spread
+                geometrically across heads ('gla' only).
+            init_std / out_init_std: Projection init for 'gla'; out defaults to init_std.
         """
         super().__init__()
+        if style not in ('legacy', 'gla'):
+            raise ValueError("style must be 'legacy' or 'gla'")
         self.d_model = d_model
         self.num_heads = num_heads
         self.d_head = d_head or (d_model // num_heads)
+        self.style = style
+        self.gate_tau = gate_tau
         self.backend = 'reference'  # CPU reference; training CLI explicitly selects CUDA FLA.
-        
+
         assert d_model % num_heads == 0, "d_model must be divisible by num_heads"
-        
+
         # Projections for Q, K, V, O.
         self.q_proj = CPUStableLinear(d_model, num_heads * self.d_head, bias=bias)
         self.k_proj = CPUStableLinear(d_model, num_heads * self.d_head, bias=bias)
         self.v_proj = CPUStableLinear(d_model, num_heads * self.d_head, bias=bias)
         self.o_proj = CPUStableLinear(num_heads * self.d_head, d_model, bias=bias)
-        
-        # Initialize with smaller variance to stabilize training.
-        for proj in [self.q_proj, self.k_proj, self.v_proj, self.o_proj]:
-            nn.init.xavier_uniform_(proj.weight, gain=0.01)
-    
+
+        if style == 'legacy':
+            # Initialize with smaller variance to stabilize training.
+            for proj in [self.q_proj, self.k_proj, self.v_proj, self.o_proj]:
+                nn.init.xavier_uniform_(proj.weight, gain=0.01)
+            return
+
+        for proj in [self.q_proj, self.k_proj, self.v_proj]:
+            nn.init.normal_(proj.weight, std=init_std)
+        nn.init.normal_(self.o_proj.weight, std=out_init_std or init_std)
+        # Decoupled low-rank forget gate: what to keep is no longer what is written.
+        self.gate_down = CPUStableLinear(d_model, gate_rank, bias=False)
+        self.gate_up = CPUStableLinear(gate_rank, num_heads * self.d_head, bias=True)
+        nn.init.normal_(self.gate_down.weight, std=init_std)
+        nn.init.normal_(self.gate_up.weight, std=init_std)
+        with torch.no_grad():
+            lo, hi = half_life_range
+            half_lives = torch.logspace(math.log10(lo), math.log10(hi), num_heads)
+            # alpha = 0.5 ** (1 / half_life) = sigmoid(b) ** (1 / tau)  =>  b = logit(alpha ** tau)
+            p = (0.5 ** (gate_tau / half_lives)).clamp(1e-4, 1 - 1e-4)
+            b = torch.log(p) - torch.log1p(-p)
+            self.gate_up.bias.copy_(b.repeat_interleave(self.d_head))
+        # Per-head RMSNorm on the readout (GLA's GroupNorm) keeps attention output scale-free.
+        self.out_norm = nn.Parameter(torch.ones(self.d_head))
+
+    def project(self, x: torch.Tensor):
+        """Return q, k, v [B,T,H,D] and log-decay g [B,T,H,D] (fp32; None means legacy key-tied)."""
+        batch, seq_len, _ = x.shape
+        shape = (batch, seq_len, self.num_heads, self.d_head)
+        q = self.q_proj(x).view(shape)
+        k = self.k_proj(x).view(shape)
+        v = self.v_proj(x).view(shape)
+        if self.style == 'legacy':
+            return q, k, v, None
+        q = q * (self.d_head ** -0.5)
+        g = F.logsigmoid(self.gate_up(self.gate_down(x)).float()).view(shape) / self.gate_tau
+        return q, k, v, g
+
+    def readout(self, o: torch.Tensor) -> torch.Tensor:
+        """Map recurrence output [B,T,H,D] to the residual stream [B,T,d_model]."""
+        batch, seq_len = o.shape[:2]
+        if self.style == 'gla':
+            o = o.float()
+            o = o * torch.rsqrt(o.square().mean(-1, keepdim=True) + 1e-6) * self.out_norm
+            o = o.to(self.o_proj.weight.dtype)
+        return self.o_proj(o.reshape(batch, seq_len, -1))
+
     def forward(
         self,
         x: torch.Tensor,
@@ -87,7 +149,19 @@ class KeyTiedGLA(nn.Module):
                                  Used internally between tokens; exposed here for state passing.
         """
         batch, seq_len, d_model = x.shape
-        
+
+        if self.style == 'gla':
+            q, k, v, g = self.project(x)
+            if self.backend == 'fla':
+                from .training_gla import fla_gla_decay
+                output, final_state = fla_gla_decay(q, k, v, g, initial_state=recurrent_state,
+                                                    output_final_state=return_state)
+            else:
+                from .training_gla import gla_decay_reference
+                output, final_state = gla_decay_reference(q, k, v, g, initial_state=recurrent_state,
+                                                          output_final_state=return_state)
+            return self.readout(output), final_state
+
         # Project Q, K, V.
         q = self.q_proj(x)  # (batch, seq_len, num_heads * d_head)
         k = self.k_proj(x)
@@ -184,6 +258,8 @@ class KeyTiedGLA(nn.Module):
 def create_gla_head(
     d_model: int,
     num_heads: int = 8,
+    style: str = 'legacy',
+    out_init_std: Optional[float] = None,
 ) -> KeyTiedGLA:
     """Factory function to create a GLA attention head."""
     return KeyTiedGLA(
@@ -191,4 +267,6 @@ def create_gla_head(
         num_heads=num_heads,
         d_head=d_model // num_heads,
         bias=False,
+        style=style,
+        out_init_std=out_init_std,
     )
