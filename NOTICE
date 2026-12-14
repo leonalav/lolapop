@@ -1,0 +1,33 @@
+Lolapop-EQ
+Copyright 2026 the lolapop authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Converted model weights produced by this repository (for example
+checkpoints/converted_init.pt and every checkpoint trained from it) are a
+derivative work of:
+
+  SmolLM2-135M, Copyright Hugging Face (HuggingFaceTB), Apache License 2.0
+  https://huggingface.co/HuggingFaceTB/SmolLM2-135M
+
+Modifications made to the SmolLM2 weights:
+  - Only donor layers 0, 1, c, c+1, 28 and 29 are kept (c chosen by a sweep);
+    the remaining 24 decoder layers are removed.
+  - Softmax self-attention with RoPE is replaced by a gated delta-rule mixer.
+    The donor's q/o projections are copied; its 3 grouped k/v heads are
+    expanded to 9 heads by repetition; beta/decay/output-norm parameters are new.
+  - The two core layers are shared and iterated to a fixed point
+    (recurrent-depth equilibrium model); new injection and core output norms.
+  - Integrate-and-fire activation quantization is added to the FFN inputs.
+  - All weights are further trained by distillation from SmolLM2-360M
+    (Copyright Hugging Face, Apache License 2.0) on FineWeb-Edu.
+
+Third-party software used at run time (not redistributed here):
+  - flash-linear-attention / fla-core 0.6.1, MIT License
+  - Hugging Face tokenizers, safetensors, huggingface_hub, transformers,
+    datasets: Apache License 2.0
+
+Training data: HuggingFaceFW/fineweb-edu is released under ODC-By 1.0
+(license field verified on the Hugging Face dataset card, 2026-12-14).
+Packed .bin data is not committed and must not be redistributed without
+the ODC-By attribution.
