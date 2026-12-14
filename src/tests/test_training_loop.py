@@ -139,9 +139,13 @@ def test_config_rejects_silent_gpu_reference_and_invalid_depth():
         replace(config(), fixed_K=8)
 
 
-def test_unverified_mixed_precision_is_rejected():
-    with pytest.raises(ValueError, match='precision|fp32'):
-        replace(config(), device='cuda', backend='fla', precision='bf16')
+def test_only_cuda_bf16_mixed_precision_is_accepted():
+    # bf16 keeps IF spike decisions in fp32 (see AdaptiveIFLinear._forward_folded).
+    assert replace(config(), device='cuda', backend='fla', precision='bf16').precision == 'bf16'
+    with pytest.raises(ValueError, match='fp16'):
+        replace(config(), device='cuda', backend='fla', precision='fp16')
+    with pytest.raises(ValueError, match='bf16|reference'):
+        replace(config(), device='cpu', backend='reference', precision='bf16')
 
 
 def test_manifest_rejects_stale_provenance_and_changed_binary(tmp_path):

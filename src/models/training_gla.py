@@ -61,6 +61,32 @@ def fla_gla(q, k, v, initial_state=None, output_final_state=True):
     return output, state.float() if state is not None else None
 
 
+def gla_decay_reference(q, k, v, g, initial_state=None, output_final_state=True):
+    """Reference for the decoupled gate: S_t = exp(g_t) * S_{t-1} + k_t v_t^T, o_t = S_t^T q_t."""
+    batch, length, heads, width = q.shape
+    state = (torch.zeros(batch, heads, width, v.shape[-1], dtype=torch.float32, device=q.device)
+             if initial_state is None else initial_state.float())
+    pieces = []
+    for t in range(length):
+        kt, vt, qt = k[:, t].float(), v[:, t].float(), q[:, t].float()
+        state = state * g[:, t].float().exp().unsqueeze(-1) + kt.unsqueeze(-1) * vt.unsqueeze(-2)
+        pieces.append(torch.matmul(qt.unsqueeze(-2), state).squeeze(-2))
+    return torch.stack(pieces, dim=1).to(v.dtype), state if output_final_state else None
+
+
+def fla_gla_decay(q, k, v, g, initial_state=None, output_final_state=True):
+    """FLA chunk kernel with an explicit (decoupled) natural-log decay; q is pre-scaled."""
+    if q.device.type != 'cuda':
+        raise RuntimeError('The FLA training backend requires CUDA tensors')
+    chunk_gla = _load_fla()
+    output, state = chunk_gla(
+        q=q.contiguous(), k=k.contiguous(), v=v.contiguous(), g=g.float().contiguous(),
+        scale=1.0, initial_state=initial_state.float() if initial_state is not None else None,
+        output_final_state=output_final_state,
+    )
+    return output, state.float() if state is not None else None
+
+
 def configure_gla_backend(model, backend='auto'):
     if backend not in ('auto', 'reference', 'fla'):
         raise ValueError('backend must be auto, reference or fla')

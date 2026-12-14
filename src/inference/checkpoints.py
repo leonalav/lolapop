@@ -39,7 +39,8 @@ def load_checkpoint(path, num_heads=8, if_k=None):
     if d_model % num_heads:
         raise ValueError('num_heads must divide d_model; it cannot be inferred from projection shapes')
     model = SpikingGLATransformer(vocab_size=vocab_size, d_model=d_model, d_ff=d_ff,
-                                  num_heads=num_heads, device='cpu').float()
+                                  num_heads=num_heads, device='cpu',
+                                  attn_style=config.get('attn_style', 'legacy')).float()
     model.load_state_dict(weights, strict=True)
     if if_k is None:
         if_k = config.get('if_k', .5)  # Current training factory; not stored in bare weights.
@@ -48,6 +49,7 @@ def load_checkpoint(path, num_heads=8, if_k=None):
     for layer in model.modules():
         if isinstance(layer, AdaptiveIFLinear):
             layer.k = if_k
+            layer.quantize = config.get('quantize', True)
     model.eval()
     return model, dict(path=str(Path(path).resolve()), vocab_size=vocab_size, d_model=d_model,
                       d_ff=d_ff, num_heads=num_heads, if_k=if_k,
