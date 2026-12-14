@@ -35,7 +35,7 @@ if __package__ in (None, ''):
 
 from src.data.dataset import BinaryDataset, load_manifest, parse_count  # noqa: E402
 from src.inference.checkpoints import load_checkpoint, read_checkpoint, save_checkpoint  # noqa: E402
-from src.models.equilibrium import EquilibriumLM, count_parameters, step_weights  # noqa: E402
+from src.models.equilibrium import EquilibriumLM, count_parameters, step_weights, trace_floats  # noqa: E402
 from src.training import schedule  # noqa: E402
 from src.training.losses import fused_kl_ce, jacobian_fd, kl_ce_sums, stage1_loss, teacher_log_probs  # noqa: E402
 
@@ -53,7 +53,7 @@ STAGE_DEFAULTS = {
 TRAIN_DEFAULTS = dict(device='cuda', precision='bf16', micro_batch=16, seq_len=2048, tokens_per_step=131072,
                       kl_chunk=2048, grad_clip=1.0, min_lr_ratio=0.1, checkpoint_minutes=15.0,
                       eval_interval_steps=100, eval_sequences=64, log_interval_steps=10, seed=42,
-                      temperature=1.0, compile=False)
+                      temperature=1.0, fused=True, cuda_graphs=True)
 
 
 # ----------------------------------------------------------------------------- config
@@ -168,6 +168,10 @@ class DistillTrainer:
             raise ValueError('CPU runs use fp32')
         self.model = model.to(self.device)
         self.model.set_backend('fla' if self.device.type == 'cuda' else 'reference')
+        # Compiled fused block path on CUDA (src/models/fused.py); eager modules elsewhere.
+        self.model.set_fused(self.device.type == 'cuda' and s.get('fused', True))
+        # No-grad fixed-point iterations replay captured CUDA graphs (bit-identical results).
+        self.model.set_cuda_graphs(self.device.type == 'cuda' and s.get('fused', True) and s.get('cuda_graphs', True))
         if self.device.type == 'cuda':
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
@@ -260,7 +264,12 @@ class DistillTrainer:
             self.model.spike_schedule(schedule.spike_phase(self.tokens, s['tokens'], s['spike_phases']))
         self.optimizer.zero_grad(set_to_none=True)
         started = time.perf_counter()
-        totals: Dict[str, float] = {}
+        totals: Dict[str, torch.Tensor] = {}   # device tensors; one host sync per optimizer step
+
+        def add(key, value):
+            value = value.detach() / s['grad_accum']
+            totals[key] = totals[key] + value if key in totals else value
+
         n_solve = 0
         gamma = 0.0
         jacobian = False
@@ -270,21 +279,24 @@ class DistillTrainer:
             jacobian = gamma > 0 and self.step % s['gamma_every'] == 0
         step_tokens = 0
         residual_trace = None
+        pin = self.device.type == 'cuda'
         for _ in range(s['grad_accum']):
             ids, labels = self.data.next_batch(s['micro_batch'])
-            ids, labels = ids.to(self.device, non_blocking=True), labels.to(self.device, non_blocking=True)
-            tokens = int((labels != -100).sum())
+            tokens = max(int((labels != -100).sum()), 1)   # counted on the CPU, before the copy
             step_tokens += ids.numel()
+            if pin:
+                ids, labels = ids.pin_memory(), labels.pin_memory()
+            ids, labels = ids.to(self.device, non_blocking=True), labels.to(self.device, non_blocking=True)
             if self.stage == 1:
                 targets = self.donor.attention_targets(ids, self.block_for_layer)
                 with self.autocast():
                     loss, parts = stage1_loss(self.model, targets, self.block_for_layer)
                 for layer, value in parts.items():
-                    totals[f'nmse_layer{layer}'] = totals.get(f'nmse_layer{layer}', 0.) + value / s['grad_accum']
+                    add(f'nmse_layer{layer}', value)
                 (loss / s['grad_accum']).backward()
-                totals['loss'] = totals.get('loss', 0.) + float(loss.detach()) / s['grad_accum']
+                add('loss', loss)
                 continue
-            # Teacher log-probs once per micro-batch, shared by every supervised grad step.
+            # Teacher targets once per micro-batch, shared by every supervised grad step.
             teacher_lp = teacher_log_probs(self.teacher.final_hidden(ids), self.teacher.head_weight(), s['kl_chunk'])
             with self.autocast():
                 out = self.model(ids, n_solve=n_solve, grad_steps=s['grad_steps'])
@@ -292,21 +304,21 @@ class DistillTrainer:
                 loss = 0.
                 for j, (w, hidden) in enumerate(zip(weights, out['hiddens'])):
                     head_loss, ce, kl = fused_kl_ce(hidden, self.model.embed.weight, labels, teacher_lp,
-                                                    kl_coef=w / max(tokens, 1),
-                                                    ce_coef=w * s['lambda_ce'] / max(tokens, 1), chunk=s['kl_chunk'])
+                                                    kl_coef=w / tokens, ce_coef=w * s['lambda_ce'] / tokens,
+                                                    chunk=s['kl_chunk'])
                     loss = loss + head_loss
-                    totals[f'kl_step{j}'] = totals.get(f'kl_step{j}', 0.) + float(kl) / max(tokens, 1) / s['grad_accum']
-                    totals[f'ce_step{j}'] = totals.get(f'ce_step{j}', 0.) + float(ce) / max(tokens, 1) / s['grad_accum']
+                    add(f'kl_step{j}', kl / tokens)
+                    add(f'ce_step{j}', ce / tokens)
                 if out['fp_residual'] is not None and s['lambda_fp']:
                     loss = loss + s['lambda_fp'] * out['fp_residual']
-                    totals['fp'] = totals.get('fp', 0.) + float(out['fp_residual'].detach()) / s['grad_accum']
+                    add('fp', out['fp_residual'])
                 if jacobian:
                     penalty = jacobian_fd(self.model, out['u'], out['x'])
                     loss = loss + gamma * penalty
-                    totals['jacobian'] = totals.get('jacobian', 0.) + float(penalty.detach()) / s['grad_accum']
+                    add('jacobian', penalty)
             (loss / s['grad_accum']).backward()
             del teacher_lp
-            totals['loss'] = totals.get('loss', 0.) + float(loss.detach()) / s['grad_accum']
+            add('loss', loss)
             residual_trace = out['residual_trace']
         norm = torch.nn.utils.clip_grad_norm_([p for p in self.model.parameters() if p.requires_grad], s['grad_clip'])
         if not torch.isfinite(norm):
@@ -319,11 +331,14 @@ class DistillTrainer:
         self.tokens += step_tokens
         self.elapsed += seconds
         tps = step_tokens / seconds
-        metrics = dict(totals, lr=lr, grad_norm=float(norm), n_solve=n_solve, gamma=gamma, jacobian_step=jacobian,
+        names = list(totals)
+        values = torch.stack([totals[k].float() for k in names]).tolist() if names else []
+        metrics = dict(zip(names, values))
+        metrics.update(lr=lr, grad_norm=float(norm), n_solve=n_solve, gamma=gamma, jacobian_step=jacobian,
                        seconds=seconds, tokens_per_second=tps,
                        mfu=self.flops_per_token(n_solve, jacobian) * tps / PEAK_FLOPS['L40S'])
         if residual_trace is not None:
-            metrics['residual_trace'] = residual_trace
+            metrics['residual_trace'] = trace_floats(residual_trace)
         if self.device.type == 'cuda':
             metrics['gpu_memory_gb'] = torch.cuda.max_memory_allocated() / 2**30
         if self.stage == 3:
@@ -344,7 +359,7 @@ class DistillTrainer:
                     with self.autocast():
                         _, parts = stage1_loss(self.model, targets, self.block_for_layer)
                     for layer, value in parts.items():
-                        per_layer[layer] = per_layer.get(layer, 0.) + value / len(self.validation)
+                        per_layer[layer] = per_layer.get(layer, 0.) + float(value) / len(self.validation)
                 result['heldout_nmse'] = {str(k): v for k, v in sorted(per_layer.items())}
                 result['g3_max_nmse'] = max(per_layer.values())
             else:

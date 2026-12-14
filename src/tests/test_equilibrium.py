@@ -217,3 +217,28 @@ def test_fla_model_matches_reference_model():
     state = m.init_state(2, 'cuda')
     out, state, _ = m.step(ids[:, 0], state, max_iters=4, tol=0)
     torch.testing.assert_close(out, ref[:, 0], atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(not CUDA, reason='CUDA required')
+def test_fused_path_and_cuda_graphs_match_eager_on_gpu():
+    pytest.importorskip('fla.ops.gated_delta_rule')
+    torch.backends.cuda.matmul.allow_tf32 = False
+    m = model(d_model=128, num_heads=2, d_ff=96).cuda()
+    ids = torch.randint(0, 97, (2, 64), device='cuda')
+    with torch.no_grad():
+        eager, _ = m.logits(ids, max_iters=5, tol=0)
+        m.set_fused(True)
+        fused, _ = m.logits(ids, max_iters=5, tol=0)
+        m.set_cuda_graphs(True)
+        graphed, solved = m.logits(ids, max_iters=5, tol=0)
+        graphed_again, _ = m.logits(ids, max_iters=5, tol=0)   # replay of the captured graph
+    torch.testing.assert_close(fused, eager, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(graphed, fused, atol=0, rtol=0)
+    torch.testing.assert_close(graphed_again, fused, atol=0, rtol=0)
+    assert len(m._graphs) == 1 and solved['iterations'] == 5
+    # Training forward: graphed no-grad iterations, then differentiable grad steps.
+    m.train()
+    out = m(ids, n_solve=4, grad_steps=2)
+    sum(h.float().pow(2).mean() for h in out['hiddens']).backward()
+    assert len(out['residual_trace']) == 6 and out['residual_trace'][0] is None
+    assert all(p.grad is not None for p in m.core.parameters())

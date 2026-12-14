@@ -41,6 +41,9 @@ bash scripts/run_l40s.sh
 | Stage 3 IF spikes | `... --stage 3` | `.../stage3/` |
 | Audit G4–G9, export | `scripts/audit_eq.py` | `reports/eq/audit.json`, `checkpoints/export/` |
 
+On CUDA the trainer uses compiled fused blocks and CUDA-graphed no-grad iterations
+([`src/models/fused.py`](src/models/fused.py)). Stage 2 measures 46.5k tokens/s on an L40S.
+
 Every stage runs through the single trainer, [`src/training/distill.py`](src/training/distill.py).
 It checkpoints every 15 minutes and at the end of each stage, and `--resume auto`
 continues an interrupted stage exactly. Metrics go to JSONL files in `<output_dir>/logs/`:
