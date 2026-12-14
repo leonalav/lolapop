@@ -110,6 +110,11 @@ def main(argv=None):
     torch.manual_seed(0)
     ids = torch.randint(0, cpu_model.config.vocab_size, (1, 24))
     gates['G9'] = verify(cpu_model, ids)
+    trained = Path('reports/eq/parity_trained.json')
+    if trained.exists():   # G2 measured on the trained stage-2 model (the gate of record)
+        parity = json.loads(trained.read_text())
+        gates['G2_trained'] = {'max_delta': parity['G2']['max_delta'], 'tolerance': 0.02,
+                               'passed': parity['G2']['passed'], 'checkpoint': parity['checkpoint']}
     audit['gates'] = gates
     audit['export'] = export(stage3, args.export_dir)
     audit['seconds'] = time.time() - started

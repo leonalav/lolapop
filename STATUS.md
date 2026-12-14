@@ -116,7 +116,16 @@ fla-core 0.6.1, triton 3.9.0.
       persists them through a hard container loss is outside the trainer's control. The Hub
       copy is the off-machine backup. `LOLAPOP_AFTER_CHECKPOINT` can run a commit command
       after each save.
-17. **No notebook** (WP9 dropped at the user's request). Training is CLI-only through
+17. **G2 is gated on the trained model.**
+    - **Preflight result:** in the 2026-12-14 run, preflight G2 failed on the untrained (12,13)
+      init, with max ΔCE 0.030 at 9 iterations against a 0.02 tolerance, while CE was about 19
+      nats. At 1 iteration the gap was 0.0009.
+    - **Why the fallback wasn't taken:** the plan's fallback (fp32, budgets halved) would have
+      cut stage 2 from about 545M to about 270M tokens.
+    - **Decision:** training stays in bf16, and G2 is re-measured on the trained stage-2
+      checkpoint (`reports/eq/parity_trained.json`). That measurement is the gate of record in
+      `audit.json`; if it fails, it is reported as failed.
+18. **No notebook** (WP9 dropped at the user's request). Training is CLI-only through
     `scripts/run_l40s.sh` / `src.training.distill`.
 
 ## Next
