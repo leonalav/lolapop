@@ -188,6 +188,9 @@ class DistillTrainer:
         self.validation = fixed_windows(config['data']['manifest'], 'validation', s['seq_len'], s['eval_sequences'], eval_batch)
         self.train_probe = fixed_windows(config['data']['manifest'], 'train_probe', s['seq_len'], s['eval_sequences'], eval_batch)
         self.teachers = teachers if teachers is not None else {}
+        if 'tiny-random' in (config['teacher'].get('donor'), config['teacher'].get('logits')):
+            # Seeded, so a later stage in a new process rebuilds the same in-memory donor.
+            self.teachers.setdefault('_tiny_donor', build_tiny_donor(model.config.vocab_size))
         teacher_dtype = torch.bfloat16 if s['precision'] == 'bf16' else torch.float32
         if stage == 1:
             self.donor = load_teacher(config['teacher'].get('donor', 'HuggingFaceTB/SmolLM2-135M'),
