@@ -86,6 +86,35 @@
         "seq_len": 512
       },
       "minutes": 3.846750338872274
+    },
+    "core_20_21": {
+      "core": [
+        20,
+        21
+      ],
+      "heldout_kl": 4.270222425460815,
+      "heldout_ce": 6.737964510917664,
+      "tokens": 65536,
+      "stage1_g3_max_nmse": 0.32863906025886536,
+      "calibration": {
+        "tokens": 32768,
+        "layers": {
+          "prelude_out": 2,
+          "core_in": 20,
+          "core_out": 22,
+          "coda_in": 28
+        },
+        "donor_rms_core_in": 44.85348892211914,
+        "donor_rms_coda_in": 51.86739730834961,
+        "inject_scale_rms": 14.857894897460938,
+        "inject_scale_max": 87.14575958251953,
+        "f_scale_rms": 32.35982894897461,
+        "f_scale_max": 235.7173309326172,
+        "ratio_coda_in_over_core_in": 1.156373752739926,
+        "sequences": 64,
+        "seq_len": 512
+      },
+      "minutes": 3.8218193570772807
     }
   },
   "settings": {
@@ -97,5 +126,12 @@
     "tokens_per_step": "16384",
     "eval_sequences": "32",
     "work_dir": "checkpoints/sweep"
-  }
+  },
+  "chosen": [
+    20,
+    21
+  ],
+  "rule": "lowest held-out KL",
+  "spread_nats": 0.561363160610199,
+  "lowest": "core_20_21"
 }
