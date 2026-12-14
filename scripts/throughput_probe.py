@@ -34,6 +34,7 @@ def probe(config, stage, init, steps, warmup):
     try:
         cfg = copy.deepcopy(config)
         cfg['run']['output_dir'] = str(work)
+        cfg['hub'] = None   # probes/sweeps never upload
         cfg['train'] = dict(cfg['train'], eval_interval_steps=10**9, checkpoint_minutes=10**9, log_interval_steps=1)
         override = {'eval_sequences': 4}
         if stage == 2:

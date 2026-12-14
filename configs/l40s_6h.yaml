@@ -11,6 +11,11 @@ model:
 teacher:
   donor: HuggingFaceTB/SmolLM2-135M      # stage-1 attention targets (the layers we copied)
   logits: HuggingFaceTB/SmolLM2-360M     # stage-2/3 KL; fallback to the 135M donor (WP8)
+hub:                                     # intermediate states on the Hugging Face Hub (needs HF_TOKEN)
+  repo_id: leonidas123/lolapop-eq
+  upload_every_minutes: 30               # checkpoints every 15 min; every other one is uploaded
+  private: true                          # only used if the repo has to be created
+  resume_from_hub: true                  # empty local stage dir -> continue from the Hub copy
 train:
   device: cuda
   precision: bf16
@@ -22,7 +27,12 @@ train:
   kl_chunk: 4096
   grad_clip: 1.0
   min_lr_ratio: 0.1
-  checkpoint_minutes: 15
+  checkpoint_minutes: 15                 # rolling ckpt_<step>.pt + latest.json; also final.pt per stage
+  checkpoint_steps: 0                    # >0: also every N optimizer steps
+  keep_checkpoints: 3                    # rolling local checkpoints kept per stage
+  max_bad_steps: 3                       # consecutive non-finite steps before a rollback
+  max_rollbacks: 3
+  extend_lr_ratio: 0.3                   # --extend: re-warm to 0.3 x stage peak LR, then cosine
   eval_interval_steps: 100
   eval_sequences: 64
   log_interval_steps: 10

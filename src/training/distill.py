@@ -21,9 +21,14 @@ from contextlib import nullcontext
 import copy
 import json
 import math
+import os
 from pathlib import Path
 import random
+import re
+import signal
+import subprocess
 import sys
+import threading
 import time
 from typing import Dict, List, Optional
 
@@ -53,7 +58,12 @@ STAGE_DEFAULTS = {
 TRAIN_DEFAULTS = dict(device='cuda', precision='bf16', micro_batch=16, seq_len=2048, tokens_per_step=131072,
                       kl_chunk=2048, grad_clip=1.0, min_lr_ratio=0.1, checkpoint_minutes=15.0,
                       eval_interval_steps=100, eval_sequences=64, log_interval_steps=10, seed=42,
-                      temperature=1.0, fused=True, cuda_graphs=True)
+                      temperature=1.0, fused=True, cuda_graphs=True,
+                      # robustness / continued training
+                      checkpoint_steps=0, keep_checkpoints=3, max_bad_steps=3, max_rollbacks=3,
+                      extend_lr_ratio=0.3, extend_warmup_fraction=0.02, shutdown_wait_seconds=60.0,
+                      final_wait_minutes=30.0, after_checkpoint_cmd=None)
+PREEMPTED_EXIT_CODE = 75   # EX_TEMPFAIL: state saved on SIGTERM/SIGINT; rerun to continue
 
 
 # ----------------------------------------------------------------------------- config
@@ -226,6 +236,11 @@ class DistillTrainer:
         self.residual_history: List[float] = []
         self.eval_history: List[Dict] = []
         self.last_checkpoint_time = time.time()
+        self.segments = [{'start': 0, 'end': s['tokens'], 'peak': s['lr'], 'warmup_fraction': s['warmup_fraction']}]
+        self.bad_steps = self.rollbacks = self.skipped_steps = 0
+        self.stop_signal = None
+        self.preempted = False
+        self.hub = None
         torch.manual_seed(s['seed'] + stage)
 
     # -- helpers ----------------------------------------------------------------
@@ -257,7 +272,7 @@ class DistillTrainer:
     # -- one optimizer step -----------------------------------------------------
     def train_step(self):
         s = self.settings
-        lr = schedule.lr_at(self.tokens, s['tokens'], s['lr'], s['warmup_fraction'], s['min_lr_ratio'])
+        lr = schedule.lr_segments(self.tokens, self.segments, s['min_lr_ratio'])
         for group in self.optimizer.param_groups:
             group['lr'] = lr
         if self.stage == 3:
@@ -321,9 +336,11 @@ class DistillTrainer:
             add('loss', loss)
             residual_trace = out['residual_trace']
         norm = torch.nn.utils.clip_grad_norm_([p for p in self.model.parameters() if p.requires_grad], s['grad_clip'])
-        if not torch.isfinite(norm):
-            raise FloatingPointError(f'non-finite gradient norm at step {self.step}')
-        self.optimizer.step()
+        finite = bool(torch.isfinite(norm) & torch.isfinite(totals['loss']))   # one host sync per step
+        if finite:
+            self.optimizer.step()
+        else:
+            self.optimizer.zero_grad(set_to_none=True)   # skip the update; the batch is consumed
         if self.device.type == 'cuda':
             torch.cuda.synchronize()
         seconds = time.perf_counter() - started
@@ -334,7 +351,7 @@ class DistillTrainer:
         names = list(totals)
         values = torch.stack([totals[k].float() for k in names]).tolist() if names else []
         metrics = dict(zip(names, values))
-        metrics.update(lr=lr, grad_norm=float(norm), n_solve=n_solve, gamma=gamma, jacobian_step=jacobian,
+        metrics.update(lr=lr, grad_norm=float(norm), n_solve=n_solve, gamma=gamma, jacobian_step=jacobian, skipped=not finite,
                        seconds=seconds, tokens_per_second=tps,
                        mfu=self.flops_per_token(n_solve, jacobian) * tps / PEAK_FLOPS['L40S'])
         if residual_trace is not None:
@@ -409,23 +426,52 @@ class DistillTrainer:
         return {'stage': self.stage, 'step': self.step, 'tokens': self.tokens, 'elapsed': self.elapsed,
                 'data': self.data.state(), 'gamma_boosted': self.gamma_boosted,
                 'residual_history': self.residual_history, 'eval_history': self.eval_history,
+                'segments': self.segments, 'skipped_steps': self.skipped_steps, 'rollbacks': self.rollbacks,
                 'settings': {k: v for k, v in self.settings.items()}}
 
     def save(self, name):
+        """Write a full resume state atomically (fsync), then point ``latest.json`` at it."""
         rng = {'python': self.rng.getstate(), 'torch': torch.get_rng_state(),
                'cuda': torch.cuda.get_rng_state_all() if self.device.type == 'cuda' else None}
         spikes = sorted(n for n, b in self.model.named_blocks() if b.ffn.gate.quantize)
         path = save_checkpoint(self.stage_dir / name, self.model, trainer=self.trainer_state(),
                                optimizer=self.optimizer.state_dict(), rng=rng, layer_map=self.layer_map,
                                spikes=spikes, conversion=self.conversion if hasattr(self, 'conversion') else None)
+        write_pointer(self.stage_dir, path.name, self.step, self.tokens, final=name == 'final.pt')
         self.last_checkpoint_time = time.time()
+        command = os.environ.get('LOLAPOP_AFTER_CHECKPOINT') or self.settings.get('after_checkpoint_cmd')
+        if command:  # e.g. a volume-commit command; failures are logged, never fatal
+            result = subprocess.run(command, shell=True, env=dict(os.environ, LOLAPOP_CHECKPOINT=str(path)))
+            if result.returncode:
+                self.log('after_checkpoint_failed', command=command, returncode=result.returncode)
         return path
 
+    def checkpoint(self, final=False, upload=None):
+        """Rolling (or final) checkpoint, retention, and a Hub upload when due."""
+        if final:
+            previous = self.stage_dir / 'final.pt'
+            if previous.exists():   # an extension keeps the earlier end-of-stage state
+                old = read_pointer_tokens(previous)
+                previous.replace(self.stage_dir / f'final_{old}.pt')
+            path = self.save('final.pt')
+        else:
+            path = self.save(f'ckpt_{self.step:07d}.pt')
+        if self.hub is not None and (final or upload or (upload is None and self.hub.due())):
+            self.hub.submit(self.stage, path, self.step, self.tokens, final=final, log_file=self.log_path)
+        self.prune()
+        return path
+
+    def prune(self):
+        keep = max(1, int(self.settings['keep_checkpoints']))
+        protected = self.hub.pending() if self.hub is not None else set()
+        rolling = sorted(self.stage_dir.glob('ckpt_*.pt'), key=checkpoint_step, reverse=True)
+        for old in rolling[keep:]:
+            if old.resolve() not in protected:
+                old.unlink(missing_ok=True)
+
     def resume(self, path):
-        state = read_checkpoint(path, map_location='cpu')
+        state = validated_state(path, self.stage, self.data.manifest['data_hash'])
         trainer = state['trainer']
-        if trainer['stage'] != self.stage:
-            raise ValueError(f"{path} is a stage-{trainer['stage']} checkpoint, not stage {self.stage}")
         self.model.load_state_dict(state['model'])
         self.optimizer.load_state_dict(state['optimizer'])
         self.step, self.tokens, self.elapsed = trainer['step'], trainer['tokens'], trainer['elapsed']
@@ -434,40 +480,177 @@ class DistillTrainer:
         self.gamma_boosted = trainer['gamma_boosted']
         self.residual_history = list(trainer['residual_history'])
         self.eval_history = list(trainer['eval_history'])
+        recorded = trainer.get('settings', {}).get('tokens', self.settings['tokens'])
+        self.segments = [dict(x) for x in trainer.get('segments') or
+                         [{'start': 0, 'end': recorded, 'peak': self.settings['lr'],
+                           'warmup_fraction': self.settings['warmup_fraction']}]]
+        self.skipped_steps = trainer.get('skipped_steps', 0)
+        self.rollbacks = trainer.get('rollbacks', 0)
         python_state = state['rng']['python']
         self.rng.setstate((python_state[0], tuple(python_state[1]), python_state[2]))
         torch.set_rng_state(state['rng']['torch'])
         if state['rng']['cuda'] is not None and self.device.type == 'cuda':
             torch.cuda.set_rng_state_all(state['rng']['cuda'])
+        self.reconcile_budget()
+        self.log('resume', path=str(path), from_step=self.step, from_tokens=self.tokens, segments=self.segments)
+
+    def reconcile_budget(self):
+        """Apply a changed stage budget to the LR schedule (continued training)."""
+        s, last = self.settings, self.segments[-1]
+        budget = s['tokens']
+        if budget == last['end']:
+            return
+        if budget > last['end'] and self.tokens >= last['end']:
+            # The stage had finished: re-warm to a lower peak and decay over the extension.
+            segment = {'start': self.tokens, 'end': budget, 'peak': s['lr'] * s['extend_lr_ratio'],
+                       'warmup_fraction': s['extend_warmup_fraction'], 'extension': True}
+            self.segments.append(segment)
+            self.log('extend', **segment)
+        elif budget > self.tokens:
+            self.log('budget_changed', old_end=last['end'], new_end=budget)
+            last['end'] = budget
+
+    def rollback(self):
+        """After repeated non-finite steps: restore weights + optimizer from the newest valid
+        checkpoint; keep the data cursor so the offending batches are not replayed."""
+        self.rollbacks += 1
+        if self.rollbacks > self.settings['max_rollbacks']:
+            raise FloatingPointError(f'{self.rollbacks - 1} rollbacks did not clear non-finite steps')
+        path = newest_valid_checkpoint(self.stage_dir, self.stage, self.data.manifest['data_hash'])
+        if path is None:
+            raise FloatingPointError('non-finite steps and no valid checkpoint to roll back to')
+        state = read_checkpoint(path, map_location='cpu')
+        self.model.load_state_dict(state['model'])
+        self.optimizer.load_state_dict(state['optimizer'])
+        self.bad_steps = 0
+        self.log('rollback', path=str(path), to_step=state['trainer']['step'], rollbacks=self.rollbacks)
 
     # -- loop --------------------------------------------------------------------
+    def _on_signal(self, signum, frame):
+        if self.stop_signal is not None:     # second signal: stop immediately
+            raise KeyboardInterrupt
+        self.stop_signal = signum
+
     def fit(self, max_steps: Optional[int] = None):
         s = self.settings
         self.model.train()
         steps_done = 0
         print(json.dumps({'stage': self.stage, 'start_tokens': self.tokens, 'budget': s['tokens'],
                           'trainable': sum(p.numel() for p in self.model.parameters() if p.requires_grad),
-                          'grad_accum': s['grad_accum'], 'device': str(self.device)}), flush=True)
-        while self.tokens < s['tokens'] and (max_steps is None or steps_done < max_steps):
-            metrics = self.train_step()
-            steps_done += 1
-            if self.step == 1 or self.step % s['log_interval_steps'] == 0:
-                record = self.log('train', **metrics)
-                brief = {k: (round(v, 4) if isinstance(v, float) else v) for k, v in record.items()
-                         if k not in ('residual_trace', 'event')}
-                print(json.dumps(brief), flush=True)
-            if self.step % s['eval_interval_steps'] == 0:
-                print(json.dumps(self.log('eval', **self.evaluate())), flush=True)
-            if time.time() - self.last_checkpoint_time > 60 * s['checkpoint_minutes']:
-                self.save('latest.pt')
+                          'grad_accum': s['grad_accum'], 'device': str(self.device),
+                          'hub': None if self.hub is None else self.hub.repo_id}), flush=True)
+        handlers = {}
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGUSR1):
+                handlers[sig] = signal.signal(sig, self._on_signal)
+        try:
+            while self.tokens < s['tokens'] and (max_steps is None or steps_done < max_steps):
+                metrics = self.train_step()
+                steps_done += 1
+                if metrics['skipped']:
+                    self.skipped_steps += 1
+                    self.bad_steps += 1
+                    self.log('skipped_step', loss=metrics.get('loss'), grad_norm=metrics['grad_norm'],
+                             consecutive=self.bad_steps)
+                    if self.bad_steps >= s['max_bad_steps']:
+                        self.rollback()
+                else:
+                    self.bad_steps = 0
+                if self.step == 1 or self.step % s['log_interval_steps'] == 0:
+                    record = self.log('train', **metrics)
+                    brief = {k: (round(v, 4) if isinstance(v, float) else v) for k, v in record.items()
+                             if k not in ('residual_trace', 'event')}
+                    print(json.dumps(brief), flush=True)
+                if self.step % s['eval_interval_steps'] == 0:
+                    print(json.dumps(self.log('eval', **self.evaluate())), flush=True)
+                if self.stop_signal is not None:
+                    path = self.checkpoint(upload=True)
+                    waited = self.hub.wait(s['shutdown_wait_seconds']) if self.hub is not None else True
+                    self.preempted = True
+                    self.log('preempted', signal=int(self.stop_signal), checkpoint=str(path), upload_finished=waited)
+                    print(json.dumps({'stage': self.stage, 'preempted': True, 'checkpoint': str(path)}), flush=True)
+                    return None
+                due_time = time.time() - self.last_checkpoint_time > 60 * s['checkpoint_minutes']
+                due_steps = s['checkpoint_steps'] and self.step % s['checkpoint_steps'] == 0
+                if due_time or due_steps:
+                    self.checkpoint()
+        finally:
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
         if self.tokens >= s['tokens']:
             final = self.evaluate()
             self.log('eval', final=True, **final)
-            self.save('latest.pt')
-            path = self.save('final.pt')
+            path = self.checkpoint(final=True)
+            if self.hub is not None and not self.hub.wait(60 * s['final_wait_minutes']):
+                self.log('hub_wait_timeout', minutes=s['final_wait_minutes'])
             print(json.dumps({'stage': self.stage, 'final': str(path), **final}, default=float), flush=True)
             return final
         return None
+
+
+def checkpoint_step(path: Path) -> int:
+    match = re.search(r'ckpt_(\d+)\.pt$', str(path))
+    return int(match.group(1)) if match else -1
+
+
+def write_pointer(stage_dir: Path, name: str, step: int, tokens: int, final: bool = False):
+    pointer = stage_dir / 'latest.json'
+    temporary = pointer.with_suffix('.json.tmp')
+    temporary.write_text(json.dumps({'file': name, 'step': step, 'tokens': tokens, 'final': final}) + '\n')
+    temporary.replace(pointer)
+
+
+def read_pointer(stage_dir: Path) -> Optional[Dict]:
+    try:
+        return json.loads((Path(stage_dir) / 'latest.json').read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def read_pointer_tokens(final_path: Path) -> int:
+    pointer = read_pointer(final_path.parent)
+    if pointer and pointer.get('file') == final_path.name:
+        return int(pointer['tokens'])
+    return int(read_checkpoint(final_path)['trainer']['tokens'])
+
+
+def validated_state(path, stage: int, data_hash: str):
+    """Load a checkpoint and check it can resume this stage: format, stage, data, finite weights."""
+    state = read_checkpoint(path, map_location='cpu')
+    trainer = state.get('trainer')
+    if not trainer or 'optimizer' not in state:
+        raise ValueError(f'{path} has no trainer/optimizer state (weights-only checkpoint)')
+    if trainer['stage'] != stage:
+        raise ValueError(f"{path} is a stage-{trainer['stage']} checkpoint, not stage {stage}")
+    if trainer['data'].get('data_hash') not in (None, data_hash):
+        raise ValueError(f'{path} was trained on a different data manifest')
+    bad = [k for k, v in state['model'].items() if v.is_floating_point() and not torch.isfinite(v).all()]
+    if bad:
+        raise ValueError(f'{path} has non-finite weights: {bad[:3]}')
+    return state
+
+
+def newest_valid_checkpoint(stage_dir: Path, stage: int, data_hash: str, log=None) -> Optional[Path]:
+    """The pointer target if valid, else the newest valid rolling/final/latest checkpoint."""
+    stage_dir = Path(stage_dir)
+    candidates = []
+    pointer = read_pointer(stage_dir)
+    if pointer:
+        candidates.append(stage_dir / pointer['file'])
+    candidates += sorted(stage_dir.glob('ckpt_*.pt'), key=checkpoint_step, reverse=True)
+    candidates += [stage_dir / 'final.pt', stage_dir / 'latest.pt']
+    seen = set()
+    for path in candidates:
+        if path in seen or not path.exists():
+            continue
+        seen.add(path)
+        try:
+            validated_state(path, stage, data_hash)
+            return path
+        except Exception as exc:  # corrupt, truncated, NaN, wrong stage: try the next one
+            if log:
+                log('invalid_checkpoint', path=str(path), error=f'{type(exc).__name__}: {exc}'[:300])
+    return None
 
 
 # ----------------------------------------------------------------------------- entry point
@@ -496,18 +679,46 @@ def initial_model(config, stage, init_path, settings):
     return model, layer_map, data_state, state.get('conversion'), None
 
 
-def run_stage(config, stage, init=None, resume=None, max_steps=None, teachers=None, settings_override=None):
+def run_stage(config, stage, init=None, resume=None, max_steps=None, teachers=None, settings_override=None,
+              extend=None, hub_api=None):
+    """Run (or continue) one stage. ``resume``: None, 'auto' or a path. ``extend``: extra tokens
+    beyond the stage's completed budget (continued training from its final state)."""
     settings = stage_settings(config, stage)
     settings.update(settings_override or {})
     output = Path(config['run']['output_dir'])
     stage_dir = output / f'stage{stage}'
+    manifest_hash = load_manifest(config['data']['manifest'], verify_bins=False)['data_hash']
+    pointer = read_pointer(stage_dir)
+    if extend:
+        if not pointer:
+            raise ValueError(f'--extend needs a trained stage {stage} in {stage_dir}')
+        settings['tokens'] = int(pointer['tokens']) + int(extend)
+        resume = resume or 'auto'
+    hub_log = lambda event, **values: _append_log(output, stage, event, values)
+    from src.training.hub import make_hub
+    hub = make_hub(config, log=hub_log, api=hub_api)
     if resume == 'auto':
-        resume = stage_dir / 'latest.pt' if (stage_dir / 'latest.pt').exists() else None
-        if resume is not None and (stage_dir / 'final.pt').exists():
-            print(json.dumps({'stage': stage, 'status': 'already complete', 'final': str(stage_dir / 'final.pt')}))
-            return None, None
+        resume = newest_valid_checkpoint(stage_dir, stage, manifest_hash, log=hub_log)
+        if resume is None and hub is not None and (config.get('hub') or {}).get('resume_from_hub', True):
+            fetched = hub.fetch_latest(stage, stage_dir)
+            if fetched is not None:
+                fetched_trainer = read_checkpoint(fetched)['trainer']
+                write_pointer(stage_dir, fetched.name, fetched_trainer['step'], fetched_trainer['tokens'],
+                              final=fetched.name == 'final.pt')
+                hub_log('hub_fetch', path=str(fetched), step=fetched_trainer['step'])
+                resume = newest_valid_checkpoint(stage_dir, stage, manifest_hash, log=hub_log)
+        if resume is not None:
+            done = read_checkpoint(resume)['trainer']['tokens']
+            if done >= settings['tokens'] and (stage_dir / 'final.pt').exists():
+                print(json.dumps({'stage': stage, 'status': 'already complete', 'tokens': done,
+                                  'final': str(stage_dir / 'final.pt')}))
+                return None, None
     if init is None:
         init = config['model']['init'] if stage == 1 else str(output / f'stage{stage - 1}' / 'final.pt')
+        if stage > 1 and not Path(init).exists() and hub is not None:
+            previous = hub.fetch_latest(stage - 1, output / f'stage{stage - 1}')
+            if previous is None or previous.name != 'final.pt':
+                raise FileNotFoundError(f'{init} is missing locally and on the Hub')
     torch.manual_seed(settings['seed'])
     model, layer_map, data_state, conversion, tiny = initial_model(config, stage, init, settings)
     teachers = teachers if teachers is not None else {}
@@ -515,9 +726,19 @@ def run_stage(config, stage, init=None, resume=None, max_steps=None, teachers=No
         teachers.setdefault('_tiny_donor', tiny)
     trainer = DistillTrainer(config, stage, model, layer_map, output, teachers, data_state, settings)
     trainer.conversion = conversion
+    trainer.hub = hub
+    if hub is not None:
+        hub.log = trainer.log
     if resume:
         trainer.resume(resume)
     return trainer, trainer.fit(max_steps)
+
+
+def _append_log(output, stage, event, values):
+    path = Path(output) / 'logs' / f'stage{stage}.jsonl'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a', encoding='utf-8') as file:
+        file.write(json.dumps({'event': event, 'stage': stage, **values}, default=str) + '\n')
 
 
 def main(argv=None):
@@ -529,6 +750,7 @@ def main(argv=None):
     parser.add_argument('--max-steps', type=int, help='stop after this many steps (probes, smoke)')
     parser.add_argument('--tokens', help='override the stage token budget, e.g. 200M')
     parser.add_argument('--micro-batch', type=int)
+    parser.add_argument('--extend', help='continue a finished stage for this many more tokens, e.g. 200M')
     args = parser.parse_args(argv)
     config = load_config(args.config)
     override = {}
@@ -539,7 +761,10 @@ def main(argv=None):
         settings = stage_settings(config, args.stage)
         override['grad_accum'] = settings['tokens_per_step'] // (args.micro_batch * settings['seq_len'])
     resume = None if args.resume == 'none' else args.resume
-    run_stage(config, args.stage, args.init, resume, args.max_steps, settings_override=override)
+    trainer, _ = run_stage(config, args.stage, args.init, resume, args.max_steps, settings_override=override,
+                           extend=parse_count(args.extend) if args.extend else None)
+    if trainer is not None and trainer.preempted:
+        sys.exit(PREEMPTED_EXIT_CODE)
 
 
 if __name__ == '__main__':

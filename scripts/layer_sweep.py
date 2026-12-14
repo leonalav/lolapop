@@ -60,6 +60,7 @@ def main(argv=None):
         init = save_checkpoint(work / 'init.pt', model, conversion={k: v for k, v in conversion.items() if k != 'mapping'})
         cfg = copy.deepcopy(config)
         cfg['run']['output_dir'] = str(work)
+        cfg['hub'] = None   # probes/sweeps never upload
         cfg['train'] = dict(cfg['train'], seed=cfg['train'].get('seed', 42) + 4242, tokens_per_step=args.tokens_per_step,
                             eval_interval_steps=10**9, checkpoint_minutes=10**9, eval_sequences=4, log_interval_steps=50)
         budget1 = args.stage1_steps * args.tokens_per_step

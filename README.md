@@ -49,6 +49,40 @@ It checkpoints every 15 minutes and at the end of each stage, and `--resume auto
 continues an interrupted stage exactly. Metrics go to JSONL files in `<output_dir>/logs/`:
 tokens/s, MFU, each loss term, the residual trace, n_solve, spike rates and GPU memory.
 
+## Checkpoints, resuming and continued training
+
+| What | Default |
+|---|---|
+| Rolling checkpoint `stage<k>/ckpt_<step>.pt` + `latest.json` pointer | every 15 min (`checkpoint_minutes`); optional `checkpoint_steps`; newest 3 kept |
+| End-of-stage state `stage<k>/final.pt` | always |
+| Upload to the Hub repo `leonidas123/lolapop-eq` | every 30 min (`hub.upload_every_minutes`) + each `final.pt`; logs too |
+
+Each checkpoint is a full resume state (weights, optimizer, RNG, data cursor, LR schedule),
+written atomically with fsync.
+
+- **Resume:** `--resume auto`, the default, continues from the newest checkpoint that loads
+  and has finite weights, skipping corrupt ones. If the local stage directory is empty, it
+  downloads the newest state from the Hub.
+- **Preemption:** SIGTERM or SIGINT saves a checkpoint, uploads it when the Hub is
+  configured, and exits with code 75. Rerunning `scripts/run_l40s.sh` continues from there.
+- **Crashes:** the script restarts a crashed stage up to `MAX_RESTARTS`=5 times.
+- **Non-finite steps:** they're skipped. After 3 in a row, the weights roll back to the last
+  valid checkpoint and the bad batches are not replayed.
+
+Continued training past a finished stage:
+
+```bash
+python -m src.training.distill --config configs/l40s_6h.effective.yaml --stage 3 --extend 200M
+```
+
+This continues from `final.pt`, keeps the old one as `final_<tokens>.pt`, and re-warms the
+LR to 0.3× the stage peak (`extend_lr_ratio`) before a cosine decay over the extension.
+
+Hub uploads need a write token: `export HF_TOKEN=...` in the shell that runs the pipeline.
+`python -m src.training.hub --config configs/l40s_6h.yaml --check` verifies access, and
+`run_l40s.sh` runs that check first. To train without uploads, set `hub.enabled: false` or
+`LOLAPOP_NO_HUB=1`.
+
 ## Inference (CPU by default)
 
 ```bash

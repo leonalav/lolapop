@@ -7,6 +7,7 @@ Writes are atomic (temp file + replace).
 from __future__ import annotations
 
 from dataclasses import asdict
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -27,8 +28,19 @@ def save_checkpoint(path, model: EquilibriumLM, **extra):
     path.parent.mkdir(parents=True, exist_ok=True)
     state = {'format': FORMAT, 'config': asdict(model.config), 'model': model.state_dict(), **extra}
     temporary = path.with_suffix(path.suffix + '.tmp')
-    torch.save(state, temporary)
+    with open(temporary, 'wb') as file:      # durable: data, then rename, then directory entry
+        torch.save(state, file)
+        file.flush()
+        os.fsync(file.fileno())
     temporary.replace(path)
+    try:
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except OSError:
+        pass  # some filesystems do not support directory fsync
     return path
 
 

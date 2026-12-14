@@ -104,7 +104,19 @@ fla-core 0.6.1, triton 3.9.0.
     `torch.compile`, not FLA's in-kernel option, so the kernel call keeps the §9.1 contract.
 15. **Stage-1 budget capped at the plan's 100M tokens**; the rest of its 30-minute slot goes
     to stage 2.
-16. **No notebook** (WP9 dropped at the user's request). Training is CLI-only through
+16. **Robust continued training (beyond the plan):**
+    - **Checkpointing:** rolling checkpoints that are validated on resume, saved on SIGTERM
+      with exit code 75, with up to 5 automatic restarts per stage.
+    - **Non-finite steps:** skipped, with a rollback after repeats.
+    - **Extension:** `--extend TOKENS` continues a finished stage with a re-warmed schedule.
+    - **Hub sync:** to `leonidas123/lolapop-eq` every 30 minutes and at each stage end, with
+      resume-from-Hub. Real uploads are untested from this session, which has no `HF_TOKEN`;
+      the upload and resume logic is tested against an in-memory fake Hub.
+    - **Volume durability:** checkpoint writes are fsynced, but whether the Modal volume
+      persists them through a hard container loss is outside the trainer's control. The Hub
+      copy is the off-machine backup. `LOLAPOP_AFTER_CHECKPOINT` can run a commit command
+      after each save.
+17. **No notebook** (WP9 dropped at the user's request). Training is CLI-only through
     `scripts/run_l40s.sh` / `src.training.distill`.
 
 ## Next
