@@ -9,6 +9,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
+# Compile/autotune caches on the persistent volume: restarts skip recompilation.
+export TORCHINDUCTOR_CACHE_DIR=${TORCHINDUCTOR_CACHE_DIR:-$PWD/checkpoints/.cache/inductor}
+export TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-$PWD/checkpoints/.cache/triton}
+MAX_RESTARTS=${MAX_RESTARTS:-5}          # automatic resumes per stage after a crash
+PREEMPTED=75                             # trainer exit code after saving on SIGTERM/SIGINT
 CONFIG=${CONFIG:-configs/l40s_6h.yaml}
 EFFECTIVE=${EFFECTIVE:-configs/l40s_6h.effective.yaml}
 REPORTS=reports/eq
@@ -37,6 +42,16 @@ PY
 }
 
 MANIFEST=$(cfg "$CONFIG" data.manifest)
+if python - "$CONFIG" <<'PY'
+import sys, yaml
+hub = yaml.safe_load(open(sys.argv[1])).get('hub') or {}
+sys.exit(0 if hub.get('repo_id') and hub.get('enabled', True) else 1)
+PY
+then
+  log "hub: checking Hugging Face access ($(cfg "$CONFIG" hub.repo_id))"
+  python -m src.training.hub --config "$CONFIG" --check \
+    || { log "hub: no access. Export HF_TOKEN (write scope) in this shell, or set hub.enabled: false"; exit 1; }
+fi
 if [ ! -f "$MANIFEST" ]; then
   log "data: preparing 1.2B FineWeb-Edu tokens (CPU; normally done before the session)"
   python -m src.data.dataset --source fineweb_edu --tokens 1.2B --output-dir "$(dirname "$MANIFEST")"
@@ -89,9 +104,25 @@ set_cfg "$EFFECTIVE" "model.core=[${CORE// /, }]"
 
 # --- training ------------------------------------------------------------------------
 for STAGE in 1 2 3; do
-  log "stage $STAGE"
-  python -m src.training.distill --config "$EFFECTIVE" --stage "$STAGE" --resume auto \
-    2>&1 | tee -a "logs/stage$STAGE.out"
+  ATTEMPT=0
+  while true; do
+    log "stage $STAGE (attempt $((ATTEMPT + 1)))"
+    set +e
+    python -m src.training.distill --config "$EFFECTIVE" --stage "$STAGE" --resume auto \
+      2>&1 | tee -a "logs/stage$STAGE.out"
+    STATUS=${PIPESTATUS[0]}
+    set -e
+    if [ "$STATUS" -eq 0 ]; then break; fi
+    if [ "$STATUS" -eq "$PREEMPTED" ]; then
+      log "stage $STAGE preempted: state saved. Rerun this script to continue."; exit "$PREEMPTED"
+    fi
+    ATTEMPT=$((ATTEMPT + 1))
+    if [ "$ATTEMPT" -gt "$MAX_RESTARTS" ]; then
+      log "stage $STAGE failed $ATTEMPT times (last exit $STATUS); giving up"; exit "$STATUS"
+    fi
+    log "stage $STAGE exited $STATUS; resuming from the newest valid checkpoint in 30 s"
+    sleep 30
+  done
 done
 
 # --- audit ---------------------------------------------------------------------------
@@ -101,4 +132,8 @@ python scripts/audit_eq.py --config "$EFFECTIVE" --output "$REPORTS/audit.json"
 STATUS=$?
 set -e
 log "audit exit status $STATUS (1 = at least one measured gate failed; see $REPORTS/audit.json)"
+if python -m src.training.hub --config "$EFFECTIVE" --folder "$REPORTS" --to reports/eq; then
+  python -m src.training.hub --config "$EFFECTIVE" --folder checkpoints/export/lolapop-eq-smol --to export \
+    || log "hub: export upload failed (local copy in checkpoints/export/)"
+fi
 exit $STATUS

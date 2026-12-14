@@ -1,0 +1,83 @@
+{
+  "device": "NVIDIA L40S",
+  "teacher": "HuggingFaceTB/SmolLM2-360M",
+  "slots_hours": {
+    "1": 0.5,
+    "2": 3.25,
+    "3": 1.0
+  },
+  "efficiency": 0.9,
+  "stage1": {
+    "steps": 15,
+    "tokens_per_step": 131072,
+    "tokens_per_second_mean": 201404.64940698913,
+    "tokens_per_second_min": 200301.06164011062,
+    "tokens_per_second_max": 202086.6426437421,
+    "mfu_mean": 0.21749134206134957,
+    "peak_memory_gb": 1.8913078308105469,
+    "micro_batch": 4
+  },
+  "stage2": {
+    "steps": 30,
+    "tokens_per_step": 131072,
+    "tokens_per_second_mean": 46781.562424637676,
+    "tokens_per_second_min": 38772.75038170657,
+    "tokens_per_second_max": 56484.48646740269,
+    "mfu_mean": 0.22257930942883491,
+    "peak_memory_gb": 9.407933235168457,
+    "micro_batch": 4,
+    "n_solve_samples": [
+      3,
+      4,
+      0,
+      6,
+      3,
+      4,
+      4,
+      7,
+      7,
+      3,
+      1,
+      5,
+      4,
+      3,
+      5,
+      8,
+      0,
+      0,
+      6,
+      6,
+      3,
+      5,
+      8,
+      7,
+      0,
+      1,
+      6,
+      2,
+      1,
+      3
+    ]
+  },
+  "fallback_rule": {
+    "stage2_tokens_in_3_5h": 589447686.5504347,
+    "threshold": 250000000.0,
+    "triggered": false
+  },
+  "budgets": {
+    "1": 99876864,
+    "2": 545128448,
+    "3": 151519232
+  },
+  "seconds": {
+    "1": 496.512867475689,
+    "2": 11653.487132524311,
+    "3": 3240.0
+  },
+  "planned_budgets": {
+    "1": "100M",
+    "2": "700M",
+    "3": "200M"
+  },
+  "effective_config": "configs/l40s_6h.effective.yaml"
+}

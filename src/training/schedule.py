@@ -50,3 +50,19 @@ def spike_phase(tokens: int, total: int, phases: Sequence[Sequence[str]]) -> Lis
     """Equal token phases; phase i enables the cumulative block groups phases[i]."""
     index = min(len(phases) - 1, int(len(phases) * tokens / total))
     return list(phases[index])
+
+
+def lr_segments(tokens: int, segments: Sequence[dict], min_ratio: float = 0.1) -> float:
+    """LR over a list of schedule segments {start, end, peak, warmup_fraction}.
+
+    The first segment is the stage's own warmup + cosine. A continued-training extension
+    appends a segment that re-warms to its own (lower) peak and decays again, so extending a
+    finished stage never jumps the LR back to the stage peak or stretches a finished cosine.
+    """
+    segment = segments[-1]
+    for candidate in segments:
+        if candidate['start'] <= tokens < candidate['end']:
+            segment = candidate
+            break
+    return lr_at(tokens - segment['start'], segment['end'] - segment['start'], segment['peak'],
+                 segment['warmup_fraction'], min_ratio)

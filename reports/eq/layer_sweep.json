@@ -1,0 +1,101 @@
+{
+  "candidates": {
+    "core_8_9": {
+      "core": [
+        8,
+        9
+      ],
+      "heldout_kl": 4.831585586071014,
+      "heldout_ce": 7.29736465215683,
+      "tokens": 65536,
+      "stage1_g3_max_nmse": 0.34681588411331177,
+      "calibration": {
+        "tokens": 32768,
+        "layers": {
+          "prelude_out": 2,
+          "core_in": 8,
+          "core_out": 10,
+          "coda_in": 28
+        },
+        "donor_rms_core_in": 4.925924777984619,
+        "donor_rms_coda_in": 51.86698913574219,
+        "inject_scale_rms": 5.1162614822387695,
+        "inject_scale_max": 17.540678024291992,
+        "f_scale_rms": 63.20106887817383,
+        "f_scale_max": 1171.864990234375,
+        "ratio_coda_in_over_core_in": 10.52939122569446,
+        "sequences": 64,
+        "seq_len": 512
+      },
+      "minutes": 4.174980473518372
+    },
+    "core_12_13": {
+      "core": [
+        12,
+        13
+      ],
+      "heldout_kl": 4.45772260427475,
+      "heldout_ce": 6.924307882785797,
+      "tokens": 65536,
+      "stage1_g3_max_nmse": 0.210158109664917,
+      "calibration": {
+        "tokens": 32768,
+        "layers": {
+          "prelude_out": 2,
+          "core_in": 12,
+          "core_out": 14,
+          "coda_in": 28
+        },
+        "donor_rms_core_in": 44.35662841796875,
+        "donor_rms_coda_in": 51.86739730834961,
+        "inject_scale_rms": 9.814563751220703,
+        "inject_scale_max": 86.8995361328125,
+        "f_scale_rms": 48.88172149658203,
+        "f_scale_max": 595.6698608398438,
+        "ratio_coda_in_over_core_in": 1.169326866316518,
+        "sequences": 64,
+        "seq_len": 512
+      },
+      "minutes": 3.8366096655527753
+    },
+    "core_16_17": {
+      "core": [
+        16,
+        17
+      ],
+      "heldout_kl": 4.320795953273773,
+      "heldout_ce": 6.787074327468872,
+      "tokens": 65536,
+      "stage1_g3_max_nmse": 0.2648601233959198,
+      "calibration": {
+        "tokens": 32768,
+        "layers": {
+          "prelude_out": 2,
+          "core_in": 16,
+          "core_out": 18,
+          "coda_in": 28
+        },
+        "donor_rms_core_in": 44.50104904174805,
+        "donor_rms_coda_in": 51.86739730834961,
+        "inject_scale_rms": 11.195455551147461,
+        "inject_scale_max": 86.88677978515625,
+        "f_scale_rms": 39.31792449951172,
+        "f_scale_max": 402.71136474609375,
+        "ratio_coda_in_over_core_in": 1.1655320138563683,
+        "sequences": 64,
+        "seq_len": 512
+      },
+      "minutes": 3.846750338872274
+    }
+  },
+  "settings": {
+    "config": "configs/l40s_6h.effective.yaml",
+    "output": "reports/eq/layer_sweep.json",
+    "candidates": "8,9;12,13;16,17;20,21",
+    "stage1_steps": "400",
+    "stage2_steps": "300",
+    "tokens_per_step": "16384",
+    "eval_sequences": "32",
+    "work_dir": "checkpoints/sweep"
+  }
+}
