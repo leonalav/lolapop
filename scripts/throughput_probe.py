@@ -6,7 +6,7 @@
 Stage 2 is probed with the full curriculum range (n_solve uniform in 0..solve_max) and the
 Jacobian cadence it will train with, so the rate is the steady-state average. Budgets are
 measured rate x the plan's wall-clock slot x ``--efficiency`` (evaluation/checkpoint
-overhead). Plan rule: if stage-2 tokens/s x 3.5 h < 250M, switch the KL teacher to the
+overhead); stage 1 is capped at its planned token budget and its spare time moves to stage 2. Plan rule: if stage-2 tokens/s x 3.5 h < 250M, switch the KL teacher to the
 135M donor and re-probe.
 """
 import argparse
@@ -22,6 +22,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from src.data.dataset import parse_count  # noqa: E402
 from src.training.distill import load_config, run_stage  # noqa: E402
 
 SLOTS_HOURS = {1: 0.5, 2: 3.25, 3: 1.0}       # plan §4 schedule
@@ -86,11 +87,15 @@ def main(argv=None):
         rate2 = report['stage2_after_fallback']['tokens_per_second_mean']
     rates = {1: report['stage1']['tokens_per_second_mean'], 2: rate2, 3: rate2}
     step = config['train'].get('tokens_per_step', 131072)
-    budgets = {}
-    for stage, hours in SLOTS_HOURS.items():
-        tokens = rates[stage] * hours * 3600 * args.efficiency
-        budgets[stage] = int(max(step, tokens // step * step))
+    seconds = {stage: hours * 3600 * args.efficiency for stage, hours in SLOTS_HOURS.items()}
+    # Stage 1 needs only its planned budget (layer-local, fast); its spare slot time goes to stage 2.
+    planned1 = parse_count(config['stages'].get(1, {}).get('tokens', '100M'))
+    stage1_seconds = min(seconds[1], planned1 / rates[1])
+    seconds[2] += seconds[1] - stage1_seconds
+    seconds[1] = stage1_seconds
+    budgets = {stage: int(max(step, rates[stage] * seconds[stage] // step * step)) for stage in SLOTS_HOURS}
     report['budgets'] = budgets
+    report['seconds'] = seconds
     report['planned_budgets'] = {s: config['stages'].get(s, {}).get('tokens') for s in (1, 2, 3)}
     if args.write_config:
         import yaml

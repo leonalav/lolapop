@@ -13,7 +13,7 @@ fla-core 0.6.1, triton 3.9.0.
 | Gate | Status | Evidence |
 |---|---|---|
 | G1 FLA parity (≤ 0.02 nats) | **pass** (preflight on converted core-14,15 init) | max ΔCE 0.0046; `reports/eq/smoke_parity.json` |
-| G2 bf16 parity (≤ 0.02 nats) | **pass**, close to tolerance | max ΔCE 0.0166; same file. `run_l40s.sh` re-measures on the run's init |
+| G2 bf16 parity (≤ 0.02 nats) | **pass**, close to tolerance | eager bf16 max ΔCE 0.0166, fused training path 0.0148; same file. `run_l40s.sh` re-measures on the run's init |
 | G3 stage-1 transfer | not run | |
 | G4 stage-2 quality | not run | |
 | G5 depth is useful | not run | |
@@ -41,12 +41,27 @@ fla-core 0.6.1, triton 3.9.0.
 
   Most of the starting loss comes from truncation, not from replacing softmax attention.
   The truncated row is not the §5.1 baseline 2, which is distilled.
-- **Throughput (stage 2, bf16, 360M teacher):** about 33k tokens/s at n_solve ≈ 3–7 with
-  micro-batch 4×2048, which uses 14 GB and runs at about 17% MFU. Micro-batch 16 runs out of
-  memory. The plan's planning figure was about 60k tokens/s, so stage 2's 3.25 h slot covers
-  about 390M tokens, not 700M. This still clears the teacher-fallback threshold (≥ 250M
-  tokens in 3.5 h), so the 360M teacher stays. `run_l40s.sh` sets the final budgets from its
-  own probe.
+- **Throughput (stage 2, bf16, 360M teacher, micro-batch 4×2048, n_solve 0–8 + Jacobian every
+  4th step):** **46.5k tokens/s, 22% MFU, 9.4 GB peak**, up from 33k tokens/s and 14 GB
+  (`reports/eq/throughput_fused.json`). Stage 1 runs at 202k tokens/s. With stage 1 capped at
+  its planned 100M tokens (8 minutes) and its spare slot time moved to stage 2, the probe's
+  budgets are 100M / 542M / 151M tokens for stages 1/2/3. The plan assumed 700M for stage 2.
+  Where the time went, per 8,192-token micro-batch (224 → 166 ms):
+
+  | Change | Effect |
+  |---|---|
+  | Compiled fused block path (`src/models/fused.py`): one GEMM for q/k/v/β/decay, one for gate/up; RMSNorm, casts, activations and residuals fused | student fwd+bwd 153 → 108 ms; ~7,200 → ~4,000 kernels per step |
+  | Teacher targets as bf16 logits + compiled fp32 log-sum-exp (bf16-exact; was a 1.6 GB fp32 log-prob tensor) | teacher stage 69 → 58 ms |
+  | No host syncs in the hot loop (residual traces and loss terms stay on device; one sync per optimizer step) | ~5 ms |
+  | CUDA-graphed no-grad fixed-point iterations, compiled damping/residual step | ~3 ms per 4 iterations; bit-identical |
+
+  Tried and rejected, with measurements: micro-batch 2/8/16 (38k/46k/39k tokens/s, all
+  slower than 4); compiled teacher (59 vs 53 ms eager); FP8 (e4m3, row-wise) teacher
+  (98.6 vs 52.6 ms, and KL 0.016 nats from the bf16 teacher). What remains is close to
+  hardware limits: student GEMMs run at about 173 TFLOPS against a measured bf16 ceiling of
+  190–228, and the fused elementwise kernels run near the 864 GB/s memory bandwidth.
+  `G2` now also gates the fused bf16 training path: ΔCE ≤ 0.0148 against fp32
+  (`reports/eq/smoke_parity.json`).
 
 ## Deviations from the implementation plan (deliberate, with reasons)
 
@@ -82,7 +97,14 @@ fla-core 0.6.1, triton 3.9.0.
 13. **Legacy layout:** `legacy/` holds a self-contained snapshot (`legacy/src`, scripts, docs,
     notebook). One legacy GPU test is marked xfail with the measured reason: an 8.5e-4 FLA
     GLA diff under fla-core 0.6.1.
-14. **No notebook** (WP9 dropped at the user's request). Training is CLI-only through
+14. **Compiled fused training path.** CUDA training runs the compiled fused blocks and
+    CUDA-graphed no-grad iterations (`train.fused`, `train.cuda_graphs`, both on by default).
+    The eager modules in `equilibrium.py` remain the specification, and a GPU test checks the
+    fused path against them (graphs bit-identical). The q/k L2 norm is fused by
+    `torch.compile`, not FLA's in-kernel option, so the kernel call keeps the §9.1 contract.
+15. **Stage-1 budget capped at the plan's 100M tokens**; the rest of its 30-minute slot goes
+    to stage 2.
+16. **No notebook** (WP9 dropped at the user's request). Training is CLI-only through
     `scripts/run_l40s.sh` / `src.training.distill`.
 
 ## Next

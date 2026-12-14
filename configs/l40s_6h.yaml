@@ -15,7 +15,9 @@ train:
   device: cuda
   precision: bf16
   seq_len: 2048
-  micro_batch: 4
+  micro_batch: 4                          # measured best on L40S (2/8/16 are slower)
+  fused: true                             # compiled fused blocks (src/models/fused.py)
+  cuda_graphs: true                       # graphed no-grad fixed-point iterations
   tokens_per_step: 131072
   kl_chunk: 4096
   grad_clip: 1.0

@@ -124,3 +124,24 @@ def test_stage_settings_reject_bad_accumulation(smoke_config):
     config = dict(smoke_config, train=dict(smoke_config['train'], tokens_per_step=100))
     with pytest.raises(ValueError, match='multiple'):
         stage_settings(config, 2)
+
+
+@pytest.mark.parametrize('device', ['cpu'] + (['cuda'] if torch.cuda.is_available() else []))
+def test_fused_head_matches_reference_loss_and_gradients(device):
+    from src.training.losses import fused_kl_ce, teacher_log_probs
+    torch.manual_seed(0)
+    hidden = torch.randn(3, 7, 16, device=device, requires_grad=True)
+    weight = torch.randn(50, 16, device=device, requires_grad=True)
+    teacher_hidden, teacher_weight = torch.randn(3, 7, 12, device=device), torch.randn(50, 12, device=device)
+    labels = torch.randint(0, 50, (3, 7), device=device); labels[2, 5:] = -100
+    ce, kl = kl_ce_sums(hidden, weight, labels, teacher_hidden, teacher_weight, chunk=4)
+    reference = 0.3 * kl + 0.7 * ce
+    expected = torch.autograd.grad(reference, (hidden, weight))
+    targets = teacher_log_probs(teacher_hidden, teacher_weight, chunk=5)
+    torch.testing.assert_close(targets.log_probs(), F.log_softmax(teacher_hidden.reshape(-1, 12) @ teacher_weight.T, -1))
+    loss, ce2, kl2 = fused_kl_ce(hidden, weight, labels, targets, 0.3, 0.7, chunk=4)
+    actual = torch.autograd.grad(2.0 * loss, (hidden, weight))
+    torch.testing.assert_close(loss, reference, atol=1e-4, rtol=1e-5)
+    torch.testing.assert_close((ce2, kl2), (ce.detach(), kl.detach()), atol=1e-4, rtol=1e-5)
+    for a, b in zip(actual, expected):
+        torch.testing.assert_close(a, 2.0 * b, atol=1e-5, rtol=1e-4)

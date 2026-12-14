@@ -182,14 +182,23 @@ class GatedDeltaMixer(nn.Module):
         # the Linear casts for itself. Per-head RMSNorm, then the copied donor o_proj.
         return self.o(self.out_norm(o).flatten(-2))
 
-    def forward(self, x, state=None, output_state=False):
-        """x [B,T,d] -> (out [B,T,d], final state or None)."""
-        q, k, v, g, beta = self._project(x)
-        if self._resolve(x) == 'fla':
+    def kernel(self, like, q, k, v, g, beta, state=None, output_state=False):
+        if self._resolve(like) == 'fla':
             o, final = _fla_chunk(q, k, v, g, beta, state, output_state)
         else:
             o, final = delta_rule_reference(q, k, v, g, beta, state)
-        return self._output(o), (final if output_state else None)
+        return o, (final if output_state else None)
+
+    def fused_projection(self):
+        """[q | k | v | β | decay] as one weight and bias (zero bias on q/k/v)."""
+        weight = torch.cat([self.q.weight, self.k.weight, self.v.weight, self.beta.weight, self.decay.weight])
+        bias = torch.cat([self.beta.bias.new_zeros(3 * self.q.weight.shape[0]), self.beta.bias, self.decay.bias])
+        return weight, bias
+
+    def forward(self, x, state=None, output_state=False):
+        """x [B,T,d] -> (out [B,T,d], final state or None)."""
+        o, final = self.kernel(x, *self._project(x), state=state, output_state=output_state)
+        return self._output(o), final
 
     def step(self, x, state):
         """x [B,d], state [B,H,K,V] -> (out [B,d], candidate state). ``state`` is not modified."""
@@ -260,10 +269,31 @@ class Block(nn.Module):
         self.n2 = RMSNorm(config.d_model, eps=config.norm_eps)
         self.ffn = SwiGLU(config)
 
+    fused = False   # set by EquilibriumLM.set_fused(); CUDA only
+
     def forward(self, h, state=None, output_state=False):
+        if self.fused and h.is_cuda and self._fusable():
+            return self._forward_fused(h, state, output_state)
         mixed, state = self.mix(self.n1(h), state, output_state)
         h = h + mixed
         return h + self.ffn(self.n2(h)), state
+
+    def _fusable(self):
+        flags = {l.quantize for l in self.ffn.linears()}
+        return len(flags) == 1 and not any(l.record for l in self.ffn.linears())
+
+    def _forward_fused(self, h, state, output_state):
+        from .fused import compiled
+        mix, ffn = self.mix, self.ffn
+        weight, bias = mix.fused_projection()
+        q, k, v, g, beta = compiled('pre')(h, self.n1.scale, weight, bias, self.n1.eps,
+                                           mix.q.weight.shape[0], mix.num_heads)
+        o, final = mix.kernel(h, q, k, v, g, beta, state=state, output_state=output_state)
+        gate_up = torch.cat([ffn.gate.weight, ffn.up.weight])
+        out = compiled('post')(h, o, mix.out_norm.scale, mix.o.weight, self.n2.scale, gate_up, ffn.down.weight,
+                               self.n2.eps, bool(ffn.gate.quantize), float(ffn.gate.k), int(ffn.gate.d),
+                               float(ffn.gate.v_th_min))
+        return out, final
 
     def step(self, h, state):
         mixed, state = self.mix.step(self.n1(h), state)
@@ -319,6 +349,12 @@ class EquilibriumLM(nn.Module):
         for group in BLOCK_GROUPS:
             for i, block in enumerate(getattr(self, group)):
                 yield f'{group}.{i}', block
+
+    def set_fused(self, on: bool = True):
+        """Use the compiled fused block path (src/models/fused.py) for CUDA forward passes."""
+        for block in self.modules():
+            if isinstance(block, Block):
+                block.fused = on
 
     def set_backend(self, backend):
         if backend not in ('auto', 'fla', 'reference'):
@@ -399,11 +435,67 @@ class EquilibriumLM(nn.Module):
         py, pz, new = self.phi(y, z, x, states, output_state)
         if first:
             return py, pz, torch.full(y.shape[:-1], math.inf, device=y.device), new
-        dy, dz = py - y, pz - z
-        residual = (torch.sqrt(dy.float().pow(2).sum(-1) + dz.float().pow(2).sum(-1))
-                    / torch.sqrt(y.float().pow(2).sum(-1) + z.float().pow(2).sum(-1)).clamp_min(1e-12))
-        a = self.config.damping
-        return y + a * dy, z + a * dz, residual, new
+        if y.is_cuda and self.core[0].fused:
+            from .fused import compiled
+            y, z, residual = compiled('damped')(y, z, py, pz, float(self.config.damping))
+            return y, z, residual, new
+        from .fused import damped_step
+        y, z, residual = damped_step(y, z, py, pz, self.config.damping)
+        return y, z, residual, new
+
+    # -- CUDA graphs for the no-grad fixed-point iterations ------------------------
+    use_cuda_graphs = False
+
+    def set_cuda_graphs(self, on: bool = True):
+        """Replay no-grad damped updates from captured CUDA graphs (CUDA + fused path only).
+
+        Parameters are read in place, so optimizer steps need no re-capture; graphs are keyed
+        by shape, autocast dtype and spike flags. Results equal the eager path bit for bit.
+        """
+        self.use_cuda_graphs = on
+        self._graphs = {}
+
+    def _graphs_usable(self, x):
+        return (self.use_cuda_graphs and x.is_cuda and not torch.is_grad_enabled() and self.core[0].fused
+                and not any(l.record for blk in (*self.prelude, *self.core, *self.coda) for l in blk.ffn.linears()))
+
+    def _graph_key(self, x):
+        spikes = tuple(blk.ffn.gate.quantize for blk in self.core)
+        autocast = torch.get_autocast_dtype('cuda') if torch.is_autocast_enabled('cuda') else None
+        return tuple(x.shape), x.dtype, autocast, spikes
+
+    def _graphed_iterations(self, y, z, x, count):
+        """``count`` damped no-grad updates from (y, z). -> (y, z, [per-position residual per iteration])."""
+        key = self._graph_key(x)
+        entry = self._graphs.get(key)
+        if entry is None:
+            static = {'y': y.clone(), 'z': z.clone(), 'x': x.clone()}
+
+            def body():
+                ny, nz, r, _ = self._update(static['y'], static['z'], static['x'], False)
+                return ny, nz, r
+
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                for _ in range(2):           # compile / autotune outside the capture
+                    body()
+            torch.cuda.current_stream().wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                outputs = body()
+            entry = self._graphs[key] = (graph, static, outputs)
+        graph, static, (out_y, out_z, out_r) = entry
+        static['x'].copy_(x)
+        static['y'].copy_(y)
+        static['z'].copy_(z)
+        residuals = []
+        for _ in range(count):
+            graph.replay()
+            residuals.append(out_r.clone())
+            static['y'].copy_(out_y)
+            static['z'].copy_(out_z)
+        return static['y'].clone(), static['z'].clone(), residuals
 
     def decode(self, y, states=None, output_state=False):
         h, new = y, []
@@ -417,7 +509,8 @@ class EquilibriumLM(nn.Module):
 
         Keys: hiddens (list, one per grad step), fp_residual (relative squared residual of the
         last grad step, differentiable; None when only the first step from zero ran),
-        residual_trace (mean residual per iteration, floats), final_residual, u (detached
+        residual_trace (mean residual per iteration as 0-dim GPU tensors, None for the first step
+        from zero; no host sync in the hot loop, use ``trace_floats``), final_residual, u (detached
         (y, z) entering the last grad step) and x (injection), for the Jacobian penalty.
         """
         grad_steps = self.config.grad_steps if grad_steps is None else grad_steps
@@ -428,10 +521,18 @@ class EquilibriumLM(nn.Module):
         z = torch.zeros_like(x)
         trace, first = [], True
         with torch.no_grad():
-            for _ in range(n_solve):
-                y, z, r, _ = self._update(y, z, x, first)
-                first = False
-                trace.append(float(r.mean()) if math.isfinite(float(r.mean())) else None)
+            remaining = n_solve
+            if remaining:
+                y, z, _, _ = self._update(y, z, x, True)
+                trace.append(None)
+                first, remaining = False, remaining - 1
+            if remaining and self._graphs_usable(x):
+                y, z, residuals = self._graphed_iterations(y, z, x, remaining)
+                trace.extend(r.mean() for r in residuals)
+            else:
+                for _ in range(remaining):
+                    y, z, r, _ = self._update(y, z, x, False)
+                    trace.append(r.mean())
         y, z = y.detach(), z.detach()
         hiddens, fp = [], None
         u_last = (y, z)
@@ -448,7 +549,7 @@ class EquilibriumLM(nn.Module):
                 sq = dy.float().pow(2).sum(-1) + dz.float().pow(2).sum(-1)
                 norm = (y.float().pow(2).sum(-1) + z.float().pow(2).sum(-1)).clamp_min(1e-12)
                 fp = (sq / norm).mean()
-                trace.append(float(torch.sqrt(sq.detach() / norm.detach()).mean()))
+                trace.append(torch.sqrt(sq.detach() / norm.detach()).mean())
                 a = self.config.damping
                 y, z = y + a * dy, z + a * dz
             hiddens.append(self.decode(y)[0])
@@ -468,12 +569,18 @@ class EquilibriumLM(nn.Module):
         x = self.encode(ids)[0] if encoded is None else encoded
         y, z = torch.zeros_like(x), torch.zeros_like(x)
         trace, residual, new = [], torch.full(x.shape[:-1], math.inf, device=x.device), None
+        if tol <= 0 and core_states is None and not output_state and max_iters > 1 and self._graphs_usable(x):
+            y, z, residual, _ = self._update(y, z, x, True)
+            y, z, residuals = self._graphed_iterations(y, z, x, max_iters - 1)
+            trace = [None] + [r.max() for r in residuals]
+            return {'y': y, 'z': z, 'x': x, 'iterations': max_iters, 'residual_trace': trace_floats(trace),
+                    'residual': residuals[-1], 'core_states': None}
         for k in range(max(1, max_iters)):
             y, z, residual, new = self._update(y, z, x, k == 0, core_states, output_state)
-            trace.append(float(residual.max()) if k else None)
-            if k and float(residual.max()) < tol:
+            trace.append(residual.max() if k else None)
+            if k and tol > 0 and float(trace[-1]) < tol:   # tol <= 0: fixed count, no per-step sync
                 break
-        return {'y': y, 'z': z, 'x': x, 'iterations': k + 1, 'residual_trace': trace,
+        return {'y': y, 'z': z, 'x': x, 'iterations': k + 1, 'residual_trace': trace_floats(trace),
                 'residual': residual, 'core_states': new}
 
     @torch.no_grad()
@@ -564,6 +671,15 @@ class EquilibriumLM(nn.Module):
         return self.head(self.final_norm(h)), new, {'iterations': iterations, 'residual': residual}
 
 
+def trace_floats(trace):
+    """Residual trace of 0-dim tensors (or None) -> floats, with one host sync."""
+    values = [t for t in trace if t is not None]
+    if not values:
+        return [None] * len(trace)
+    floats = iter(torch.stack([v.float() for v in values]).tolist())
+    return [None if t is None else next(floats) for t in trace]
+
+
 def parameter_category(name: str) -> str:
     if '.mix.' in name:
         return 'mixers'
@@ -609,7 +725,7 @@ def equilibrium_loss(model: EquilibriumLM, ids, labels, n_solve=0, grad_steps=No
     if gamma:
         loss = loss + gamma * jacobian_penalty(model, out['u'], out['x'])
     return loss, {'ce': float(ce.detach()), 'fp': None if out['fp_residual'] is None else float(out['fp_residual'].detach()),
-                  'final_residual': out['final_residual']}
+                  'final_residual': None if out['final_residual'] is None else float(out['final_residual'])}
 
 
 def build_model(config: EQConfig | Dict) -> EquilibriumLM:

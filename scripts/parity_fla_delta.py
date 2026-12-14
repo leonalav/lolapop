@@ -5,7 +5,8 @@
 
 Full-model CE on 200 held-out sequences at n_solve in {0, 4, 8} (= 1, 5, 9 iterations).
 G1: fp32, TF32 off; |CE(FLA chunk) - CE(Python reference scan)| <= 0.02 nats.
-G2: FLA; |CE(bf16 autocast) - CE(fp32)| <= 0.02 nats, spikes off.
+G2: FLA; |CE(bf16 autocast) - CE(fp32)| <= 0.02 nats, spikes off, for the eager modules and for
+    the training path (compiled fused blocks + CUDA-graphed iterations, src/models/fused.py).
 No CUDA -> status 'unavailable' and exit code 2; an unexecuted gate never passes.
 """
 import argparse
@@ -54,18 +55,23 @@ def main(argv=None):
                   device=torch.cuda.get_device_name(), checks={})
     timings = {}
     measured = {}
-    for name, backend, precision in (('reference_fp32', 'reference', 'fp32'), ('fla_fp32', 'fla', 'fp32'),
-                                     ('fla_bf16', 'fla', 'bf16')):
+    for name, backend, precision, fused in (('reference_fp32', 'reference', 'fp32', False),
+                                            ('fla_fp32', 'fla', 'fp32', False), ('fla_bf16', 'fla', 'bf16', False),
+                                            ('fused_bf16', 'fla', 'bf16', True)):
         model.set_backend(backend)
+        model.set_fused(fused)
+        model.set_cuda_graphs(fused)
         started = time.perf_counter()
         measured[name] = ce_by_iterations(model, batches, iterations, 'cuda', precision)
         timings[name] = time.perf_counter() - started
     for n, iters in zip(args.n_solve, iterations):
-        ref, fla_32, fla_16 = (measured[k][iters]['ce'] for k in ('reference_fp32', 'fla_fp32', 'fla_bf16'))
+        ref, fla_32, fla_16, fused_16 = (measured[k][iters]['ce']
+                                         for k in ('reference_fp32', 'fla_fp32', 'fla_bf16', 'fused_bf16'))
         result['checks'][f'n_solve={n}'] = {
             'iterations': iters, 'tokens': measured['fla_fp32'][iters]['tokens'],
-            'ce_reference_fp32': ref, 'ce_fla_fp32': fla_32, 'ce_fla_bf16': fla_16,
-            'G1_delta': abs(fla_32 - ref), 'G2_delta': abs(fla_16 - fla_32)}
+            'ce_reference_fp32': ref, 'ce_fla_fp32': fla_32, 'ce_fla_bf16': fla_16, 'ce_fused_bf16': fused_16,
+            'G1_delta': abs(fla_32 - ref), 'G2_delta': max(abs(fla_16 - fla_32), abs(fused_16 - fla_32)),
+            'G2_delta_eager': abs(fla_16 - fla_32), 'G2_delta_fused': abs(fused_16 - fla_32)}
     checks = result['checks'].values()
     result['G1'] = {'max_delta': max(c['G1_delta'] for c in checks)}
     result['G1']['passed'] = result['G1']['max_delta'] <= TOLERANCE
