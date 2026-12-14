@@ -1,0 +1,615 @@
+"""Lolapop-EQ: recurrent-depth equilibrium LM with gated delta-rule mixers and IF-spiking FFNs.
+
+This file is the specification (implementation plan §9.1). Layout::
+
+    embed -> prelude blocks -> inject_norm                      = x  (injection)
+    core Φ(y, z; x), shared weights, n_inner + 1 call slots:
+        z <- f(z + y + x)   (n_inner times)
+        y <- f(y + z)
+        f(h) = f_norm(Block_{c+n_core-1}(...Block_c(h)))
+    damped fixed-point iteration  u_{k+1} = (1 - a) u_k + a Φ(u_k),  u = (y, z), u_0 = 0
+        (the first step from u_0 = 0 is undamped: u_1 = Φ(0); 0 is not an iterate)
+    coda blocks on y -> final_norm -> tied head
+
+Mixer (per head, q/k L2-normalised, q pre-scaled by D^-1/2, β ∈ (0,1), α = exp(g)):
+
+    S_t = α_t S_{t-1} + β_t k_t (v_t - (α_t S_{t-1})^T k_t)^T      S ∈ R^{K×V}
+    o_t = S_t^T q_t
+
+identical to fla-core 0.6.1 ``naive_recurrent_gated_delta_rule``. The CUDA kernel
+call is ``chunk_gated_delta_rule(q, k, v, g, beta, scale=1.0, initial_state,
+output_final_state)`` with ``g = log α`` (log space), ``beta`` post-sigmoid, q/k
+normalised outside the kernel, state layout [N, H, K, V] in fp32 (verified against
+the installed fla-core 0.6.1 signature and naive reference; gate G1 measures it).
+
+Training (phantom gradient by damped unrolling): ``n_solve`` iterations without
+gradient, detach, then ``grad_steps`` damped iterations with gradient; each grad
+step's y is decoded and supervised.
+
+Train = inference: every mixer state is a function of the fixed-point inputs at
+earlier positions only, so the parallel causal solve over a sequence and the
+token-by-token read-iterate-commit recurrence (``prefill``/``step``) agree at the
+joint fixed point. Recurrent state size depends on layer and slot counts, never on
+the number of iterations or tokens.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import math
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+import torch
+from torch import nn
+import torch.nn.functional as F
+
+from .norms import RMSNorm
+from .quantized_linear import AdaptiveIFLinear
+
+BLOCK_GROUPS = ('prelude', 'core', 'coda')
+
+
+@dataclass
+class EQConfig:
+    vocab_size: int = 49152
+    d_model: int = 576
+    num_heads: int = 9
+    d_ff: int = 1536
+    n_prelude: int = 2
+    n_core: int = 2
+    n_coda: int = 2
+    n_inner: int = 2
+    damping: float = 0.7
+    norm_eps: float = 1e-5
+    inject_scale: float = 1.0
+    f_scale: float = 1.0
+    max_iters: int = 16
+    tol: float = 1e-3
+    grad_steps: int = 2
+    spike_k: float = 0.5
+    decay_half_life_min: float = 8.0
+    decay_half_life_max: float = 2048.0
+    backend: str = 'auto'          # 'auto' | 'fla' | 'reference'
+    bos_id: int = 0
+    eos_id: int = 0
+    init_std: float = 0.02
+
+    def __post_init__(self):
+        if self.d_model % self.num_heads:
+            raise ValueError('d_model must be divisible by num_heads')
+        if not 0 < self.damping <= 1:
+            raise ValueError('damping must be in (0, 1]')
+        if min(self.n_prelude, self.n_coda) < 0 or self.n_core < 1 or self.n_inner < 1:
+            raise ValueError('need n_core >= 1, n_inner >= 1 and nonnegative prelude/coda')
+        if self.backend not in ('auto', 'fla', 'reference'):
+            raise ValueError("backend must be 'auto', 'fla' or 'reference'")
+
+    @property
+    def head_dim(self):
+        return self.d_model // self.num_heads
+
+    @property
+    def n_slots(self):
+        return self.n_inner + 1
+
+
+# ----------------------------------------------------------------------------- mixer kernels
+
+def delta_rule_reference(q, k, v, g, beta, initial_state=None):
+    """Sequential gated delta rule in fp32. q,k,v [B,T,H,D]; g,beta [B,T,H]. -> (o, S_T)."""
+    q, k, v, g, beta = (t.float() for t in (q, k, v, g, beta))
+    B, T, H, K = k.shape
+    S = (torch.zeros(B, H, K, v.shape[-1], device=k.device, dtype=torch.float32)
+         if initial_state is None else initial_state.float())
+    outputs = []
+    for t in range(T):
+        S = S * g[:, t].exp()[..., None, None]
+        k_t = k[:, t]
+        prediction = torch.einsum('bhkv,bhk->bhv', S, k_t)
+        S = S + torch.einsum('bhk,bhv->bhkv', k_t, beta[:, t, :, None] * (v[:, t] - prediction))
+        outputs.append(torch.einsum('bhkv,bhk->bhv', S, q[:, t]))
+    return torch.stack(outputs, 1), S
+
+
+def delta_rule_step(q, k, v, g, beta, state):
+    """One token. q,k,v [B,H,D]; g,beta [B,H]; state [B,H,K,V] fp32 (not modified)."""
+    S = state * g.float().exp()[..., None, None]
+    k = k.float()
+    prediction = torch.einsum('bhkv,bhk->bhv', S, k)
+    S = S + torch.einsum('bhk,bhv->bhkv', k, beta.float()[..., None] * (v.float() - prediction))
+    return torch.einsum('bhkv,bhk->bhv', S, q.float()), S
+
+
+def _fla_chunk(q, k, v, g, beta, initial_state, output_final_state):
+    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+    return chunk_gated_delta_rule(q, k, v, g, beta.to(q.dtype), scale=1.0, initial_state=initial_state,
+                                  output_final_state=output_final_state)
+
+
+def _fla_step(q, k, v, g, beta, state):
+    from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule
+    o, S = fused_recurrent_gated_delta_rule(q[:, None], k[:, None], v[:, None], g=g[:, None].float(),
+                                            beta=beta[:, None].to(q.dtype), scale=1.0,
+                                            initial_state=state, output_final_state=True)
+    return o[:, 0], S
+
+
+class GatedDeltaMixer(nn.Module):
+    """Gated delta-rule token mixer. No RoPE: order is carried by the recurrence."""
+
+    def __init__(self, config: EQConfig):
+        super().__init__()
+        d, H = config.d_model, config.num_heads
+        self.num_heads, self.head_dim = H, config.head_dim
+        self.backend = config.backend
+        self.q = nn.Linear(d, d, bias=False)
+        self.k = nn.Linear(d, d, bias=False)
+        self.v = nn.Linear(d, d, bias=False)
+        self.o = nn.Linear(d, d, bias=False)
+        self.beta = nn.Linear(d, H, bias=True)
+        self.decay = nn.Linear(d, H, bias=True)
+        self.out_norm = RMSNorm(self.head_dim, eps=config.norm_eps)
+        for layer in (self.q, self.k, self.v, self.o):
+            nn.init.normal_(layer.weight, std=config.init_std)
+        nn.init.zeros_(self.beta.weight)
+        nn.init.zeros_(self.beta.bias)                       # β = σ(0) = 0.5
+        nn.init.zeros_(self.decay.weight)
+        with torch.no_grad():
+            self.decay.bias.copy_(decay_bias(H, config.decay_half_life_min, config.decay_half_life_max))
+
+    def _resolve(self, x):
+        backend = self.backend
+        if backend == 'auto':
+            backend = 'fla' if x.is_cuda else 'reference'
+        if backend == 'fla' and not x.is_cuda:
+            raise RuntimeError('the FLA backend needs CUDA tensors')
+        if backend == 'reference' and x.is_cuda and self.training and torch.is_grad_enabled():
+            raise RuntimeError('CUDA training requires the FLA kernel; the Python scan is for CPU and '
+                               'no-grad parity checks only')
+        return backend
+
+    def _project(self, x):
+        shape = x.shape[:-1] + (self.num_heads, self.head_dim)
+        q = F.normalize(self.q(x).float().view(shape), dim=-1) * self.head_dim ** -0.5
+        k = F.normalize(self.k(x).float().view(shape), dim=-1)
+        v = self.v(x).view(shape)
+        beta = torch.sigmoid(self.beta(x).float())
+        g = F.logsigmoid(self.decay(x).float())
+        dtype = v.dtype
+        return q.to(dtype), k.to(dtype), v, g, beta
+
+    def _output(self, o):
+        # Outside autocast o is fp32 (reference scan, or FLA on fp32 inputs); under autocast
+        # the Linear casts for itself. Per-head RMSNorm, then the copied donor o_proj.
+        return self.o(self.out_norm(o).flatten(-2))
+
+    def forward(self, x, state=None, output_state=False):
+        """x [B,T,d] -> (out [B,T,d], final state or None)."""
+        q, k, v, g, beta = self._project(x)
+        if self._resolve(x) == 'fla':
+            o, final = _fla_chunk(q, k, v, g, beta, state, output_state)
+        else:
+            o, final = delta_rule_reference(q, k, v, g, beta, state)
+        return self._output(o), (final if output_state else None)
+
+    def step(self, x, state):
+        """x [B,d], state [B,H,K,V] -> (out [B,d], candidate state). ``state`` is not modified."""
+        q, k, v, g, beta = self._project(x)
+        if self._resolve(x) == 'fla':
+            o, new = _fla_step(q, k, v, g, beta, state)
+        else:
+            o, new = delta_rule_step(q, k, v, g, beta, state)
+        return self._output(o), new
+
+
+def decay_bias(num_heads, half_life_min, half_life_max):
+    """Per-head bias b with α = σ(b) = 2^(-1/half_life); half-lives geometric in [min, max]."""
+    if num_heads == 1:
+        half_lives = torch.tensor([half_life_min])
+    else:
+        ratio = torch.arange(num_heads, dtype=torch.float64) / (num_heads - 1)
+        half_lives = half_life_min * (half_life_max / half_life_min) ** ratio
+    alpha = torch.pow(2.0, -1.0 / half_lives)
+    return torch.log(alpha / (1 - alpha)).float()
+
+
+# ----------------------------------------------------------------------------- blocks
+
+class SpikeLinear(AdaptiveIFLinear):
+    """IF-quantised linear, off by default; ``record`` keeps the last nonzero-spike fraction."""
+
+    def __init__(self, in_features, out_features, k=0.5, std=0.02):
+        super().__init__(in_features, out_features, bias=False, d=4, k=k, v_th_min=1e-6)
+        nn.init.normal_(self.weight, std=std)
+        self.quantize = False
+        self.record = False
+        self.last_spike_rate = None
+
+    def forward(self, x):
+        if self.quantize and self.record:
+            with torch.no_grad():
+                x32 = x.float()
+                v_th = (x32.abs().mean(-1, keepdim=True) / self.k).clamp(min=self.v_th_min)
+                self.last_spike_rate = float((torch.round(x32 / v_th).clamp(-self.d, self.d) != 0).float().mean())
+        return super().forward(x)
+
+
+class SwiGLU(nn.Module):
+    """down(silu(gate(x)) * up(x)), the Llama/SmolLM2 MLP form."""
+
+    def __init__(self, config: EQConfig):
+        super().__init__()
+        d, f = config.d_model, config.d_ff
+        self.gate = SpikeLinear(d, f, k=config.spike_k, std=config.init_std)
+        self.up = SpikeLinear(d, f, k=config.spike_k, std=config.init_std)
+        self.down = SpikeLinear(f, d, k=config.spike_k, std=config.init_std)
+
+    def forward(self, x):
+        return self.down(F.silu(self.gate(x)) * self.up(x))
+
+    def linears(self):
+        return (self.gate, self.up, self.down)
+
+
+class Block(nn.Module):
+    """Pre-norm residual block: h + mix(n1(h)), then h + ffn(n2(h))."""
+
+    def __init__(self, config: EQConfig):
+        super().__init__()
+        self.n1 = RMSNorm(config.d_model, eps=config.norm_eps)
+        self.mix = GatedDeltaMixer(config)
+        self.n2 = RMSNorm(config.d_model, eps=config.norm_eps)
+        self.ffn = SwiGLU(config)
+
+    def forward(self, h, state=None, output_state=False):
+        mixed, state = self.mix(self.n1(h), state, output_state)
+        h = h + mixed
+        return h + self.ffn(self.n2(h)), state
+
+    def step(self, h, state):
+        mixed, state = self.mix.step(self.n1(h), state)
+        h = h + mixed
+        return h + self.ffn(self.n2(h)), state
+
+
+# ----------------------------------------------------------------------------- state
+
+@dataclass
+class EQState:
+    """Committed recurrent state. core[slot][block]; every tensor [B, H, K, V] fp32."""
+    prelude: List[torch.Tensor]
+    core: List[List[torch.Tensor]]
+    coda: List[torch.Tensor]
+    position: int = 0
+
+    def tensors(self):
+        yield from self.prelude
+        for slot in self.core:
+            yield from slot
+        yield from self.coda
+
+    @property
+    def nbytes(self):
+        return sum(t.numel() * t.element_size() for t in self.tensors())
+
+
+# ----------------------------------------------------------------------------- model
+
+class EquilibriumLM(nn.Module):
+    def __init__(self, config: EQConfig):
+        super().__init__()
+        self.config = config
+        self.embed = nn.Embedding(config.vocab_size, config.d_model)
+        nn.init.normal_(self.embed.weight, std=config.init_std)
+        self.prelude = nn.ModuleList(Block(config) for _ in range(config.n_prelude))
+        self.inject_norm = RMSNorm(config.d_model, config.norm_eps, config.inject_scale)
+        self.core = nn.ModuleList(Block(config) for _ in range(config.n_core))
+        self.f_norm = RMSNorm(config.d_model, config.norm_eps, config.f_scale)
+        self.coda = nn.ModuleList(Block(config) for _ in range(config.n_coda))
+        self.final_norm = RMSNorm(config.d_model, config.norm_eps)
+
+    # -- small helpers ---------------------------------------------------------
+    @property
+    def vocab_size(self):
+        return self.config.vocab_size
+
+    def head(self, hidden):
+        return F.linear(hidden, self.embed.weight)
+
+    def named_blocks(self):
+        for group in BLOCK_GROUPS:
+            for i, block in enumerate(getattr(self, group)):
+                yield f'{group}.{i}', block
+
+    def set_backend(self, backend):
+        if backend not in ('auto', 'fla', 'reference'):
+            raise ValueError(backend)
+        self.config.backend = backend
+        for module in self.modules():
+            if isinstance(module, GatedDeltaMixer):
+                module.backend = backend
+
+    def freeze(self, except_: Iterable[str] = ()):
+        """Freeze every parameter except the named categories: 'mixers', 'ffn', 'norms', 'embed'."""
+        keep = set(except_)
+        unknown = keep - {'mixers', 'ffn', 'norms', 'embed'}
+        if unknown:
+            raise ValueError(f'unknown parameter categories {unknown}')
+        for name, parameter in self.named_parameters():
+            parameter.requires_grad_(parameter_category(name) in keep)
+
+    def unfreeze(self):
+        for parameter in self.parameters():
+            parameter.requires_grad_(True)
+
+    def spike_schedule(self, enabled_blocks: Iterable[str]):
+        """Enable IF spikes on the FFNs of the named blocks ('core', 'coda.1', ...); disable all others."""
+        enabled = set(enabled_blocks)
+        names = dict(self.named_blocks())
+        unknown = {e for e in enabled if e not in names and e not in BLOCK_GROUPS}
+        if unknown:
+            raise ValueError(f'unknown blocks {unknown}')
+        for name, block in names.items():
+            on = name in enabled or name.split('.')[0] in enabled
+            for linear in block.ffn.linears():
+                linear.quantize = on
+
+    def spike_rates(self):
+        """Mean nonzero-spike fraction per block from the last forward with ``record`` on."""
+        rates = {}
+        for name, block in self.named_blocks():
+            values = [l.last_spike_rate for l in block.ffn.linears() if l.quantize and l.last_spike_rate is not None]
+            if values:
+                rates[name] = sum(values) / len(values)
+        return rates
+
+    def record_spikes(self, on: bool):
+        for module in self.modules():
+            if isinstance(module, SpikeLinear):
+                module.record = on
+
+    # -- parallel (training / scoring) path -------------------------------------
+    def encode(self, ids, states=None, output_state=False):
+        h = self.embed(ids)
+        new = []
+        for i, block in enumerate(self.prelude):
+            h, s = block(h, None if states is None else states[i], output_state)
+            new.append(s)
+        return self.inject_norm(h), new
+
+    def f(self, h, states=None, output_state=False):
+        new = []
+        for i, block in enumerate(self.core):
+            h, s = block(h, None if states is None else states[i], output_state)
+            new.append(s)
+        return self.f_norm(h), new
+
+    def phi(self, y, z, x, states=None, output_state=False):
+        """One Φ evaluation. states: per-slot list of per-block initial states (or None)."""
+        n = self.config.n_inner
+        new = []
+        for slot in range(n):
+            z, s = self.f(z + y + x, None if states is None else states[slot], output_state)
+            new.append(s)
+        y, s = self.f(y + z, None if states is None else states[n], output_state)
+        new.append(s)
+        return y, z, new
+
+    def _update(self, y, z, x, first, states=None, output_state=False):
+        """Damped iterate. Returns (y_new, z_new, residual per position [B,T], slot states)."""
+        py, pz, new = self.phi(y, z, x, states, output_state)
+        if first:
+            return py, pz, torch.full(y.shape[:-1], math.inf, device=y.device), new
+        dy, dz = py - y, pz - z
+        residual = (torch.sqrt(dy.float().pow(2).sum(-1) + dz.float().pow(2).sum(-1))
+                    / torch.sqrt(y.float().pow(2).sum(-1) + z.float().pow(2).sum(-1)).clamp_min(1e-12))
+        a = self.config.damping
+        return y + a * dy, z + a * dz, residual, new
+
+    def decode(self, y, states=None, output_state=False):
+        h, new = y, []
+        for i, block in enumerate(self.coda):
+            h, s = block(h, None if states is None else states[i], output_state)
+            new.append(s)
+        return self.final_norm(h), new
+
+    def forward(self, ids, n_solve: int = 0, grad_steps: Optional[int] = None):
+        """Phantom-gradient forward. Returns final-norm hidden states (no head) per grad step.
+
+        Keys: hiddens (list, one per grad step), fp_residual (relative squared residual of the
+        last grad step, differentiable; None when only the first step from zero ran),
+        residual_trace (mean residual per iteration, floats), final_residual, u (detached
+        (y, z) entering the last grad step) and x (injection), for the Jacobian penalty.
+        """
+        grad_steps = self.config.grad_steps if grad_steps is None else grad_steps
+        if n_solve < 0 or grad_steps < 1:
+            raise ValueError('n_solve >= 0 and grad_steps >= 1 required')
+        x, _ = self.encode(ids)
+        y = torch.zeros_like(x)
+        z = torch.zeros_like(x)
+        trace, first = [], True
+        with torch.no_grad():
+            for _ in range(n_solve):
+                y, z, r, _ = self._update(y, z, x, first)
+                first = False
+                trace.append(float(r.mean()) if math.isfinite(float(r.mean())) else None)
+        y, z = y.detach(), z.detach()
+        hiddens, fp = [], None
+        u_last = (y, z)
+        for j in range(grad_steps):
+            u_last = (y.detach(), z.detach())
+            was_first = first
+            py, pz, _ = self.phi(y, z, x)
+            first = False
+            if was_first:
+                y, z = py, pz
+                trace.append(None)
+            else:
+                dy, dz = py - y, pz - z
+                sq = dy.float().pow(2).sum(-1) + dz.float().pow(2).sum(-1)
+                norm = (y.float().pow(2).sum(-1) + z.float().pow(2).sum(-1)).clamp_min(1e-12)
+                fp = (sq / norm).mean()
+                trace.append(float(torch.sqrt(sq.detach() / norm.detach()).mean()))
+                a = self.config.damping
+                y, z = y + a * dy, z + a * dz
+            hiddens.append(self.decode(y)[0])
+        finite = [t for t in trace if t is not None]
+        return {'hiddens': hiddens, 'fp_residual': fp, 'residual_trace': trace,
+                'final_residual': finite[-1] if finite else None, 'u': u_last, 'x': x.detach(),
+                'iterations': n_solve + grad_steps}
+
+    @torch.no_grad()
+    def solve(self, ids, max_iters=None, tol=None, encoded=None, core_states=None, output_state=False):
+        """Parallel fixed-point solve with residual halting (all positions below tol).
+
+        Returns dict(y, z, x, iterations, residual_trace, residual (per position), core_states).
+        """
+        max_iters = self.config.max_iters if max_iters is None else max_iters
+        tol = self.config.tol if tol is None else tol
+        x = self.encode(ids)[0] if encoded is None else encoded
+        y, z = torch.zeros_like(x), torch.zeros_like(x)
+        trace, residual, new = [], torch.full(x.shape[:-1], math.inf, device=x.device), None
+        for k in range(max(1, max_iters)):
+            y, z, residual, new = self._update(y, z, x, k == 0, core_states, output_state)
+            trace.append(float(residual.max()) if k else None)
+            if k and float(residual.max()) < tol:
+                break
+        return {'y': y, 'z': z, 'x': x, 'iterations': k + 1, 'residual_trace': trace,
+                'residual': residual, 'core_states': new}
+
+    @torch.no_grad()
+    def logits(self, ids, max_iters=None, tol=None):
+        result = self.solve(ids, max_iters, tol)
+        return self.head(self.decode(result['y'])[0]), result
+
+    # -- recurrent (inference) path ---------------------------------------------
+    def init_state(self, batch_size, device='cpu'):
+        c = self.config
+        zeros = lambda: torch.zeros(batch_size, c.num_heads, c.head_dim, c.head_dim,
+                                    device=device, dtype=torch.float32)
+        return EQState(prelude=[zeros() for _ in range(c.n_prelude)],
+                       core=[[zeros() for _ in range(c.n_core)] for _ in range(c.n_slots)],
+                       coda=[zeros() for _ in range(c.n_coda)])
+
+    @torch.no_grad()
+    def prefill(self, ids, state: Optional[EQState] = None, max_iters=None, tol=None):
+        """Parallel solve over a prompt chunk, continuing from ``state``; commits final states.
+
+        Returns (logits of the last position [B, V], new EQState, info dict).
+        """
+        state = state or self.init_state(ids.shape[0], ids.device)
+        x, prelude = self.encode(ids, state.prelude, output_state=True)
+        result = self.solve(ids, max_iters, tol, encoded=x, core_states=state.core, output_state=True)
+        hidden, coda = self.decode(result['y'], state.coda, output_state=True)
+        new = EQState(prelude=prelude, core=result['core_states'], coda=coda,
+                      position=state.position + ids.shape[1])
+        info = {'iterations': result['iterations'], 'residual': result['residual'][:, -1],
+                'residual_trace': result['residual_trace']}
+        return self.head(hidden[:, -1]), new, info
+
+    @torch.no_grad()
+    def step(self, token, state: EQState, max_iters=None, tol=None):
+        """Read-iterate-commit for one token [B]. Returns (logits [B, V], new EQState, info).
+
+        Every Φ evaluation reads the committed states S_{t-1} without changing them; the
+        candidate states of the last evaluation are committed after halting.
+        """
+        c = self.config
+        max_iters = c.max_iters if max_iters is None else max_iters
+        tol = c.tol if tol is None else tol
+        h = self.embed(token)
+        prelude = []
+        for block, s in zip(self.prelude, state.prelude):
+            h, s = block.step(h, s)
+            prelude.append(s)
+        x = self.inject_norm(h)
+
+        def f(h, slot):
+            out = []
+            for block, s in zip(self.core, state.core[slot]):
+                h, s = block.step(h, s)
+                out.append(s)
+            return self.f_norm(h), out
+
+        y, z = torch.zeros_like(x), torch.zeros_like(x)
+        residual = torch.full(x.shape[:-1], math.inf, device=x.device)
+        iterations = 0
+        for k in range(max(1, max_iters)):
+            candidates = []
+            pz = z
+            for slot in range(c.n_inner):
+                pz, s = f(pz + y + x, slot)
+                candidates.append(s)
+            py, s = f(y + pz, c.n_inner)
+            candidates.append(s)
+            iterations = k + 1
+            if k == 0:
+                y, z = py, pz
+                continue
+            dy, dz = py - y, pz - z
+            residual = (torch.sqrt(dy.float().pow(2).sum(-1) + dz.float().pow(2).sum(-1))
+                        / torch.sqrt(y.float().pow(2).sum(-1) + z.float().pow(2).sum(-1)).clamp_min(1e-12))
+            y, z = y + c.damping * dy, z + c.damping * dz
+            if float(residual.max()) < tol:
+                break
+        h, coda = y, []
+        for block, s in zip(self.coda, state.coda):
+            h, s = block.step(h, s)
+            coda.append(s)
+        new = EQState(prelude=prelude, core=candidates, coda=coda, position=state.position + 1)
+        return self.head(self.final_norm(h)), new, {'iterations': iterations, 'residual': residual}
+
+
+def parameter_category(name: str) -> str:
+    if '.mix.' in name:
+        return 'mixers'
+    if '.ffn.' in name:
+        return 'ffn'
+    if name.startswith('embed.'):
+        return 'embed'
+    return 'norms'
+
+
+def count_parameters(model: nn.Module) -> int:
+    return sum(p.numel() for p in model.parameters())
+
+
+# ----------------------------------------------------------------------------- losses (reference)
+
+def jacobian_penalty(model: EquilibriumLM, u: Tuple[torch.Tensor, torch.Tensor], x: torch.Tensor):
+    """Hutchinson estimate ‖J_Φ‖_F^2 / dim at u, with one VJP: E_ε ‖ε^T J_Φ‖^2, ε ~ N(0, I)."""
+    y = u[0].detach().requires_grad_(True)
+    z = u[1].detach().requires_grad_(True)
+    py, pz, _ = model.phi(y, z, x.detach())
+    ey, ez = torch.randn_like(py), torch.randn_like(pz)
+    gy, gz = torch.autograd.grad((py * ey).sum() + (pz * ez).sum(), (y, z), create_graph=True)
+    return (gy.float().pow(2).sum() + gz.float().pow(2).sum()) / (gy.numel() + gz.numel())
+
+
+def step_weights(n: int) -> List[float]:
+    """Deep-supervision weights w_j ∝ j (later steps weigh more), summing to 1."""
+    total = n * (n + 1) / 2
+    return [(j + 1) / total for j in range(n)]
+
+
+def equilibrium_loss(model: EquilibriumLM, ids, labels, n_solve=0, grad_steps=None,
+                     lambda_fp=0.1, gamma=0.0):
+    """Reference (untiled) CE + fixed-point + Jacobian loss for small models and tests."""
+    out = model(ids, n_solve=n_solve, grad_steps=grad_steps)
+    weights = step_weights(len(out['hiddens']))
+    ce = sum(w * F.cross_entropy(model.head(h).flatten(0, 1).float(), labels.flatten(), ignore_index=-100)
+             for w, h in zip(weights, out['hiddens']))
+    loss = ce
+    if out['fp_residual'] is not None and lambda_fp:
+        loss = loss + lambda_fp * out['fp_residual']
+    if gamma:
+        loss = loss + gamma * jacobian_penalty(model, out['u'], out['x'])
+    return loss, {'ce': float(ce.detach()), 'fp': None if out['fp_residual'] is None else float(out['fp_residual'].detach()),
+                  'final_residual': out['final_residual']}
+
+
+def build_model(config: EQConfig | Dict) -> EquilibriumLM:
+    return EquilibriumLM(config if isinstance(config, EQConfig) else EQConfig(**config))
+
+
+def config_dict(config: EQConfig) -> Dict:
+    return asdict(config)
