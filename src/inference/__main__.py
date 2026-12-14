@@ -1,4 +1,9 @@
-"""Run as python -m src.inference, or python infer.py, from the repository root."""
+"""python infer.py generate|verify --checkpoint PATH  (CPU by default).
+
+generate  prompt -> text with per-token iteration counts and residuals.
+verify    gate G9: parallel solve == token-by-token recurrence (max |Δlogit| <= 1e-3 at the
+          fixed point) and state bytes independent of iterations. Legacy checkpoints fail loudly.
+"""
 import argparse
 import json
 from pathlib import Path
@@ -7,110 +12,98 @@ import time
 
 import torch
 
-from .checkpoints import DEFAULT_CHECKPOINT_DIR, checkpoint_paths, load_checkpoint
+from .checkpoints import load_checkpoint
 from .engine import InferenceEngine
-from .evaluation import evaluate, load_examples, overlap, tokenizer, verify
+
+
+@torch.no_grad()
+def verify(model, ids, iters=200, tol=1e-7, tolerance=1e-3):
+    """Compare the parallel solve and the read-iterate-commit recurrence on the same ids."""
+    parallel, solved = model.logits(ids, max_iters=iters, tol=tol)
+    state, outputs, residuals, counts = model.init_state(ids.shape[0], ids.device), [], [], []
+    for t in range(ids.shape[1]):
+        out, state, info = model.step(ids[:, t], state, iters, tol)
+        outputs.append(out)
+        residuals.append(float(info['residual'].max()))
+        counts.append(info['iterations'])
+    recurrent = torch.stack(outputs, 1)
+    difference = float((recurrent - parallel).abs().max())
+    sizes = sorted({model.prefill(ids[:, :8], max_iters=n, tol=0)[1].nbytes for n in (1, 4, 16)})
+    return {'tokens': ids.numel(), 'max_iters': iters, 'tol': tol,
+            'parallel_iterations': solved['iterations'],
+            'parallel_final_max_residual': solved['residual_trace'][-1],
+            'recurrent_mean_iterations': sum(counts) / len(counts),
+            'recurrent_max_residual': max(residuals), 'max_abs_logit_difference': difference,
+            'logit_tolerance': tolerance, 'state_bytes': sizes,
+            'parity_passed': difference <= tolerance, 'state_size_passed': len(sizes) == 1,
+            'passed': difference <= tolerance and len(sizes) == 1}
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='Stateful CPU inference and checkpoint diagnostics')
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument('--checkpoint', type=Path, default=DEFAULT_CHECKPOINT_DIR,
-                        help='Checkpoint file or directory (generation selects latest numbered file)')
-    common.add_argument('--threads', type=int, default=1, help='CPU intra-op threads; default avoids small-matmul overhead')
-    common.add_argument('--num-heads', type=int, default=8)
-    common.add_argument('--if-k', type=float, default=None, help='Override training IF divisor; bare checkpoint default is .5')
-    common.add_argument('--chunk-size', type=int, default=32)
-    common.add_argument('--output', type=Path, help='Save JSON results')
+    common.add_argument('--checkpoint', type=Path, required=True)
+    common.add_argument('--device', default='cpu')
+    common.add_argument('--threads', type=int, default=4)
+    common.add_argument('--output', type=Path)
+    common.add_argument('--max-iters', type=int)
+    common.add_argument('--tol', type=float)
     sub = parser.add_subparsers(dest='command', required=True)
     generation = sub.add_parser('generate', parents=[common])
     prompt = generation.add_mutually_exclusive_group(required=True)
     prompt.add_argument('--prompt')
-    prompt.add_argument('--prompt-ids', help='Comma-separated token IDs (no tokenizer dependency)')
-    generation.add_argument('--max-new-tokens', type=int, default=100)
-    generation.add_argument('--K', type=int, default=4)
-    generation.add_argument('--temperature', type=float, default=0)
+    prompt.add_argument('--prompt-ids', help='comma-separated token ids (no tokenizer needed)')
+    generation.add_argument('--max-new-tokens', type=int, default=64)
+    generation.add_argument('--temperature', type=float, default=0.0)
     generation.add_argument('--top-k', type=int, default=0)
-    generation.add_argument('--top-p', type=float, default=1)
-    generation.add_argument('--repetition-penalty', type=float, default=1)
-    generation.add_argument('--halt', choices=['none', 'hidden', 'kl'], default='none')
-    generation.add_argument('--halt-threshold', type=float, default=.01)
+    generation.add_argument('--top-p', type=float, default=1.0)
+    generation.add_argument('--repetition-penalty', type=float, default=1.0)
+    generation.add_argument('--trajectories', type=int, default=1)
+    generation.add_argument('--spike-noise', type=float, default=0.0)
+    generation.add_argument('--chunk-size', type=int, default=256)
     generation.add_argument('--seed', type=int, default=42)
-    sub.add_parser('verify', parents=[common], help='Verify K=1/4 on every checkpoint in a directory')
-    scoring = sub.add_parser('evaluate', parents=[common], help='Compare full depth and optional halting on identical data')
-    scoring.add_argument('--data', type=Path, required=True, help='Held-out JSONL/text/.pt data; no implicit downloads')
-    scoring.add_argument('--train-data', type=Path, help='Training subset for memorization comparison')
-    scoring.add_argument('--K', type=int, default=4)
-    scoring.add_argument('--halt', choices=['none', 'hidden', 'kl'], default='hidden')
-    scoring.add_argument('--halt-threshold', type=float, default=.01)
-    scoring.add_argument('--identity', action='store_true', help='Also measure current-token CE to diagnose unshifted targets')
-    scoring.add_argument('--max-tokens', type=int, default=512, help='Per-record cap, including first context token')
-    scoring.add_argument('--pad-id', type=int, help='Exclude all matching target IDs, like training ignore_index')
+    generation.add_argument('--tokenizer-dir', type=Path, help='local dir with tokenizer.json + config.json')
+    check = sub.add_parser('verify', parents=[common])
+    check.add_argument('--tokens', type=int, default=24)
+    check.add_argument('--verify-iters', type=int, default=200)
+    check.add_argument('--verify-tol', type=float, default=1e-7)
     args = parser.parse_args(argv)
-    if args.threads < 1:
-        parser.error('--threads must be positive')
     torch.set_num_threads(args.threads)
-    torch.manual_seed(42)
-    paths = checkpoint_paths(args.checkpoint)
-    results = {'torch': str(torch.__version__), 'threads': args.threads, 'device': 'cpu', 'checkpoints': []}
-    if args.command == 'generate':
-        paths = paths[-1:]
-    if args.command == 'evaluate':
-        heldout = load_examples(args.data, args.max_tokens, args.pad_id)
-        train = load_examples(args.train_data, args.max_tokens, args.pad_id) if args.train_data else None
-        results['data'] = str(args.data.resolve())
-        results['max_tokens_per_example'] = args.max_tokens
-        results['pad_id'] = args.pad_id
-        if train is not None:
-            results['train_data'] = str(args.train_data.resolve())
-            results['overlap'] = overlap(train, heldout)
-    for path in paths:
-        print(f'Loading {path.name}...', file=sys.stderr, flush=True)
-        model, info = load_checkpoint(path, num_heads=args.num_heads, if_k=args.if_k)
-        record = {'model': info}
-        if args.command == 'verify':
-            record['verification'] = verify(model, chunk_size=args.chunk_size)
-        elif args.command == 'generate':
-            encoding = tokenizer() if args.prompt is not None else None
-            ids = encoding.encode(args.prompt) if encoding else [int(t) for t in args.prompt_ids.split(',')]
-            engine = InferenceEngine(model, K=args.K, chunk_size=args.chunk_size,
-                                     halt=args.halt, halt_threshold=args.halt_threshold)
-            start = time.perf_counter()
-            generated = engine.generate(torch.tensor([ids], dtype=torch.long),
-                max_new_tokens=args.max_new_tokens, temperature=args.temperature,
-                top_k=args.top_k, top_p=args.top_p, repetition_penalty=args.repetition_penalty,
-                eos_token_id=50256 if encoding else None, generator=torch.Generator().manual_seed(args.seed))[0].tolist()
-            record.update(token_ids=generated, elapsed_seconds=time.perf_counter()-start,
-                          state_bytes=engine.new_state(1).nbytes)
-            if encoding:
-                record['text'] = encoding.decode([t for t in generated if t < encoding.n_vocab])
-                record['unmapped_token_ids'] = [t for t in generated if t >= encoding.n_vocab]
-            results['checkpoints'].append(record)
-            break
+    model, checkpoint = load_checkpoint(args.checkpoint, device=args.device)
+    record = {'checkpoint': str(args.checkpoint.resolve()), 'config': checkpoint['config'],
+              'parameters': sum(p.numel() for p in model.parameters()), 'device': args.device}
+    if args.command == 'verify':
+        torch.manual_seed(0)
+        ids = torch.randint(0, model.config.vocab_size, (1, args.tokens), device=args.device)
+        record['verification'] = verify(model, ids, args.verify_iters, args.verify_tol)
+    else:
+        tokenizer = None
+        if args.prompt is not None:
+            from ..data.tokenizer import load_tokenizer
+            tokenizer = load_tokenizer(local_dir=args.tokenizer_dir)
+            ids = tokenizer.encode(args.prompt).tolist()
         else:
-            full = InferenceEngine(model, K=args.K, chunk_size=args.chunk_size)
-            record['heldout_full'] = evaluate(full, heldout)
-            if train is not None:
-                record['train_full'] = evaluate(full, train)
-            if args.identity:
-                record['heldout_identity'] = evaluate(full, heldout, objective='identity')
-                if train is not None:
-                    record['train_identity'] = evaluate(full, train, objective='identity')
-            if args.halt != 'none':
-                halted = InferenceEngine(model, K=args.K, chunk_size=args.chunk_size,
-                                          halt=args.halt, halt_threshold=args.halt_threshold)
-                record['heldout_halted'] = evaluate(halted, heldout)
-                record['halting_ce_delta'] = (record['heldout_halted']['real']['cross_entropy']
-                                              - record['heldout_full']['real']['cross_entropy'])
-        results['checkpoints'].append(record)
-        print(f'Finished {path.name}', file=sys.stderr, flush=True)
-        del model
-    rendered = json.dumps(results, indent=2, allow_nan=False)
+            ids = [int(t) for t in args.prompt_ids.split(',')]
+        engine = InferenceEngine(model, args.max_iters, args.tol, args.chunk_size,
+                                 args.trajectories, args.spike_noise)
+        started = time.perf_counter()
+        out, stats = engine.generate(torch.tensor([ids]), args.max_new_tokens, args.temperature, args.top_k,
+                                     args.top_p, args.repetition_penalty, model.config.eos_id,
+                                     torch.Generator().manual_seed(args.seed))
+        new = out[0, len(ids):].tolist()
+        record.update(prompt_ids=ids, token_ids=new, elapsed_seconds=time.perf_counter() - started,
+                      iterations=stats.iterations, residuals=stats.residuals, state_bytes=stats.state_bytes)
+        if tokenizer is not None:
+            record['text'] = tokenizer.decode(new)
+    rendered = json.dumps(record, indent=2)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(rendered + '\n', encoding='utf-8')
     print(rendered)
-    return results
+    if args.command == 'verify' and not record['verification']['passed']:
+        print('G9 FAILED', file=sys.stderr)
+        sys.exit(1)
+    return record
 
 
 if __name__ == '__main__':

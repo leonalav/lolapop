@@ -1,0 +1,7 @@
+# Install into an existing Linux CUDA PyTorch >=2.7 environment (e.g. Colab A100).
+# fla-core provides fla.ops; no Transformers dependency or inference INT8 path.
+fla-core[cuda]==0.6.0
+datasets==5.2.0
+tiktoken>=0.7
+numpy>=1.26
+pytest>=8

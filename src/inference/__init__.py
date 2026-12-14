@@ -1,4 +1,4 @@
-"""CPU inference with explicit, constant-size recurrent sequence state."""
-from .engine import InferenceEngine, InferenceOutput, SequenceState
+"""Lolapop-EQ inference: constant-size recurrent state, chunked prefill, per-token halting."""
+from .engine import GenerationStats, InferenceEngine
 
-__all__ = ['InferenceEngine', 'InferenceOutput', 'SequenceState']
+__all__ = ['GenerationStats', 'InferenceEngine']

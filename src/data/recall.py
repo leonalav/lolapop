@@ -192,3 +192,55 @@ def main(argv=None):
 
 if __name__ == '__main__':
     main()
+
+
+# ----------------------------------------------------------------------------- base-LM probes
+# Plain-text recall for a pretrained (non-chat) LM, gate G8. Facts use only held-out
+# probe-pool values; distractor sentences sit between the facts and the question.
+# Text is tokenized at evaluation time with whatever tokenizer the model uses.
+
+FILLER_SENTENCES = [
+    'The weather was mild and the sky stayed clear all afternoon.',
+    'A small library near the station opens early on weekdays.',
+    'Many students prefer to study in the morning when it is quiet.',
+    'The river flows slowly past the old stone bridge.',
+    'Fresh bread is sold at the market every Saturday.',
+    'The museum added a new room for ancient maps last year.',
+    'Most trains leave on time unless there is heavy snow.',
+    'Bees visit the garden whenever the flowers are in bloom.',
+    'The teacher wrote three questions on the board before class.',
+    'A long road winds through the hills toward the coast.',
+    'Some people like to read a few pages before they sleep.',
+    'The bakery on the corner makes a famous lemon tart.',
+]
+PLAIN_TEMPLATES = {  # slot -> (fact, question, answer prefix)
+    'name': ('My name is {v}.', 'What is my name?', 'Your name is'),
+    'place': ('I live in {v}.', 'Where do I live?', 'You live in'),
+    'food': ('Today I ate {v}.', 'What did I eat today?', 'You ate'),
+    'toy': ('My favorite toy is a {v}.', 'What is my favorite toy?', 'Your favorite toy is a'),
+    'color': ('My favorite color is {v}.', 'What is my favorite color?', 'Your favorite color is'),
+}
+
+
+def plain_recall_probes(n: int = 200, seed: int = 11, max_fillers: int = 6):
+    """-> list of {prompt, accepted, slot, fillers}; the model must continue the answer prefix."""
+    rng = random.Random(seed)
+    pools = {'name': POOLS['names']['probe'], 'place': POOLS['places']['probe'],
+             'food': POOLS['foods']['probe'], 'toy': POOLS['toys']['probe'], 'color': COLORS}
+    probes = []
+    for i in range(n):
+        slots = rng.sample(sorted(PLAIN_TEMPLATES), rng.randint(1, 3))
+        values = {s: rng.choice(pools[s]) for s in slots}
+        fillers = i % (max_fillers + 1)
+        facts = [PLAIN_TEMPLATES[s][0].format(v=values[s]) for s in slots]
+        body = ' '.join(facts + [rng.choice(FILLER_SENTENCES) for _ in range(fillers)])
+        asked = rng.choice(slots)
+        _, question, prefix = PLAIN_TEMPLATES[asked]
+        probes.append({'prompt': f'{body}\nQuestion: {question}\nAnswer: {prefix}', 'accepted': [values[asked]],
+                       'slot': asked, 'fillers': fillers})
+    return probes
+
+
+def recall_hit(continuation: str, accepted) -> bool:
+    words = continuation.strip().split('\n')[0].strip(' .,!')
+    return any(words.lower().startswith(a.lower()) for a in accepted)

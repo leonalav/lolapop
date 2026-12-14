@@ -1,0 +1,53 @@
+{
+  "checkpoint": "checkpoints/probe_init.pt",
+  "sequences": 200,
+  "seq_len": 512,
+  "tolerance_nats": 0.02,
+  "passed": true,
+  "status": "measured",
+  "fla_version": "0.6.1",
+  "torch": "2.15.0+cu132",
+  "device": "NVIDIA L40S",
+  "checks": {
+    "n_solve=0": {
+      "iterations": 1,
+      "tokens": 102400,
+      "ce_reference_fp32": 16.68178985595703,
+      "ce_fla_fp32": 16.67749206542969,
+      "ce_fla_bf16": 16.6881005859375,
+      "G1_delta": 0.004297790527342471,
+      "G2_delta": 0.010608520507812358
+    },
+    "n_solve=4": {
+      "iterations": 5,
+      "tokens": 102400,
+      "ce_reference_fp32": 17.670040588378907,
+      "ce_fla_fp32": 17.666146545410157,
+      "ce_fla_bf16": 17.65182403564453,
+      "G1_delta": 0.0038940429687492895,
+      "G2_delta": 0.01432250976562699
+    },
+    "n_solve=8": {
+      "iterations": 9,
+      "tokens": 102400,
+      "ce_reference_fp32": 17.69970458984375,
+      "ce_fla_fp32": 17.69511260986328,
+      "ce_fla_bf16": 17.678506774902345,
+      "G1_delta": 0.00459197998047145,
+      "G2_delta": 0.016605834960934374
+    }
+  },
+  "G1": {
+    "max_delta": 0.00459197998047145,
+    "passed": true
+  },
+  "G2": {
+    "max_delta": 0.016605834960934374,
+    "passed": true
+  },
+  "seconds": {
+    "reference_fp32": 33.29921188499975,
+    "fla_fp32": 10.124923575000139,
+    "fla_bf16": 3.0786852109999927
+  }
+}

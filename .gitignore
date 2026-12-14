@@ -57,3 +57,6 @@ runs/
 *.tmp
 *.bak
 .gitignore
+
+# Generated run configs
+configs/*.effective.yaml

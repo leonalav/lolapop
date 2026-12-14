@@ -29,7 +29,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from .dataset import EOS_TOKEN_ID, GPT2Tokenizer
+from .tokenizer import load_tokenizer
 
 PAD, PROMPT, ANSWER = 0, 1, 2
 USER_PREFIX, ASSISTANT_PREFIX = 'User: ', '\nAssistant:'
@@ -41,7 +41,7 @@ def encode_prompt(tokenizer, question, history: Sequence[tuple[str, str]] = ()):
     ids = []
     for u, a in history:
         ids += tokenizer.encode(f'{USER_PREFIX}{u.strip()}{ASSISTANT_PREFIX}').tolist()
-        ids += tokenizer.encode(' ' + a.strip()).tolist() + [EOS_TOKEN_ID]
+        ids += tokenizer.encode(' ' + a.strip()).tolist() + [tokenizer.eos_id]
     return ids + tokenizer.encode(f'{USER_PREFIX}{question.strip()}{ASSISTANT_PREFIX}').tolist()
 
 
@@ -50,7 +50,7 @@ def encode_conversation(turns, tokenizer):
     ids, roles = [], []
     for user, assistant in turns:
         prompt = tokenizer.encode(f'{USER_PREFIX}{user.strip()}{ASSISTANT_PREFIX}').tolist()
-        answer = tokenizer.encode(' ' + assistant.strip()).tolist() + [EOS_TOKEN_ID]
+        answer = tokenizer.encode(' ' + assistant.strip()).tolist() + [tokenizer.eos_id]
         ids += prompt + answer
         roles += [PROMPT] * len(prompt) + [ANSWER] * len(answer)
     return np.asarray(ids, dtype=np.uint16), np.asarray(roles, dtype=np.uint8)
@@ -105,7 +105,7 @@ def pack_rows(conversations, tokenizer, seq_len):
 
     def flush():
         if cur_ids:
-            ids = np.full(width, EOS_TOKEN_ID, dtype=np.uint16)
+            ids = np.full(width, tokenizer.eos_id, dtype=np.uint16)
             roles = np.zeros(width, dtype=np.uint8)
             ids[:len(cur_ids)] = cur_ids
             roles[:len(cur_roles)] = cur_roles
@@ -158,7 +158,7 @@ def prepare(conversations: Iterable, output_dir, *, holdout: Iterable | None = N
     conversation in it is excluded from training; otherwise `validation`
     conversations are drawn from `conversations` with a seeded shuffle.
     """
-    tokenizer = tokenizer or GPT2Tokenizer()
+    tokenizer = tokenizer or load_tokenizer()
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     width = seq_len + 1
@@ -190,7 +190,7 @@ def prepare(conversations: Iterable, output_dir, *, holdout: Iterable | None = N
     probe = random.Random(seed + 1).sample(train, min(train_probe, len(train)))
     splits = {name: write_split(convs, out, name, tokenizer, seq_len)
               for name, convs in (('train', train), ('validation', val), ('train_probe', probe))}
-    manifest = {'format': FORMAT_VERSION, 'seq_len': seq_len, 'seed': seed, 'eos_token_id': EOS_TOKEN_ID,
+    manifest = {'format': FORMAT_VERSION, 'seq_len': seq_len, 'seed': seed, 'eos_token_id': tokenizer.eos_id,
                 'template': {'user': USER_PREFIX, 'assistant': ASSISTANT_PREFIX, 'end_of_answer': 'EOS'},
                 'source': source, 'revision': revision, 'dropped_duplicate_or_overlong': dropped,
                 'splits': splits}

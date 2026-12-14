@@ -1,0 +1,26 @@
+# Tiny CPU smoke: random in-memory Llama donor/teacher ("tiny-random"), reference scan, fp32.
+# python -m src.data.dataset --source fineweb_edu --tokens 2M --output-dir data/fw_smoke_cpu --seq-len 64
+run:
+  output_dir: checkpoints/smoke_cpu
+data:
+  manifest: data/fw_smoke_cpu/manifest.json
+model:
+  init: tiny-random
+teacher:
+  donor: tiny-random
+  logits: tiny-random
+train:
+  device: cpu
+  precision: fp32
+  seq_len: 64
+  micro_batch: 2
+  tokens_per_step: 256
+  kl_chunk: 128
+  eval_interval_steps: 1000
+  eval_sequences: 4
+  log_interval_steps: 1
+  checkpoint_minutes: 1000000
+stages:
+  1: {tokens: 1280}
+  2: {tokens: 1280, solve_max: 2}
+  3: {tokens: 1280, solve_max: 2}
