@@ -507,11 +507,12 @@ class EquilibriumLM(nn.Module):
         return self.head(hidden[:, -1]), new, info
 
     @torch.no_grad()
-    def step(self, token, state: EQState, max_iters=None, tol=None):
+    def step(self, token, state: EQState, max_iters=None, tol=None, init_noise: float = 0.0, generator=None):
         """Read-iterate-commit for one token [B]. Returns (logits [B, V], new EQState, info).
 
         Every Φ evaluation reads the committed states S_{t-1} without changing them; the
-        candidate states of the last evaluation are committed after halting.
+        candidate states of the last evaluation are committed after halting. ``init_noise``
+        starts z at N(0, init_noise^2 * RMS(x)^2) instead of 0 (multi-trajectory decoding).
         """
         c = self.config
         max_iters = c.max_iters if max_iters is None else max_iters
@@ -531,6 +532,10 @@ class EquilibriumLM(nn.Module):
             return self.f_norm(h), out
 
         y, z = torch.zeros_like(x), torch.zeros_like(x)
+        if init_noise:
+            rms = x.float().pow(2).mean(-1, keepdim=True).sqrt()
+            noise = torch.randn(x.shape, generator=generator, device='cpu').to(x.device)
+            z = (init_noise * rms * noise).to(x.dtype)
         residual = torch.full(x.shape[:-1], math.inf, device=x.device)
         iterations = 0
         for k in range(max(1, max_iters)):

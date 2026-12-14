@@ -1,0 +1,214 @@
+"""Distillation losses with bounded memory.
+
+* ``kl_ce_sums``       chunked KL(teacher || student) and CE over the tied head: teacher and
+                       student logits exist for one token chunk at a time; each chunk is
+                       recomputed in backward (activation checkpointing), so B x T x V is
+                       never materialised for backward.
+* ``stage1_loss``      layer-local attention transfer: MSE(mix(n1(h_i)), attn_i) / Var(attn_i).
+* ``jacobian_fd``      Hutchinson ||J_Φ||_F^2 / dim via a finite-difference JVP. The VJP form in
+                       ``equilibrium.jacobian_penalty`` needs double backward through the FLA
+                       kernel, which FLA does not implement; E||J ε||^2 = ||J||_F^2 as well.
+* ``sequence_ce``      no-grad token-weighted CE for evaluation.
+"""
+from __future__ import annotations
+
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import torch
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
+
+
+def _chunk_terms(hidden, weight, labels, teacher_hidden, teacher_weight, temperature):
+    logits = F.linear(hidden, weight).float()
+    ce = F.cross_entropy(logits, labels, ignore_index=-100, reduction='sum')
+    if teacher_hidden is None:
+        return ce, ce.new_zeros(())
+    mask = labels != -100
+    teacher = F.linear(teacher_hidden, teacher_weight).float()
+    log_student = F.log_softmax(logits / temperature, -1)
+    log_teacher = F.log_softmax(teacher / temperature, -1)
+    kl = (log_teacher.exp() * (log_teacher - log_student)).sum(-1)
+    return ce, (kl * mask).sum() * temperature ** 2
+
+
+def kl_ce_sums(hidden, weight, labels, teacher_hidden=None, teacher_weight=None, chunk: int = 2048,
+               temperature: float = 1.0):
+    """-> (ce_sum, kl_sum) over real targets (labels != -100). hidden [..., d], labels [...]."""
+    hidden = hidden.reshape(-1, hidden.shape[-1])
+    labels = labels.reshape(-1)
+    if teacher_hidden is not None:
+        teacher_hidden = teacher_hidden.reshape(-1, teacher_hidden.shape[-1])
+    ce_total = kl_total = hidden.new_zeros((), dtype=torch.float32)
+    for start in range(0, labels.numel(), chunk):
+        end = start + chunk
+        args = (hidden[start:end], weight, labels[start:end],
+                None if teacher_hidden is None else teacher_hidden[start:end], teacher_weight, temperature)
+        if torch.is_grad_enabled() and hidden.requires_grad:
+            ce, kl = checkpoint(_chunk_terms, *args, use_reentrant=False)
+        else:
+            ce, kl = _chunk_terms(*args)
+        ce_total = ce_total + ce
+        kl_total = kl_total + kl
+    return ce_total, kl_total
+
+
+def _compute_dtype(tensor):
+    if tensor.is_cuda and torch.is_autocast_enabled('cuda'):
+        return torch.get_autocast_dtype('cuda')
+    return torch.float32
+
+
+@torch.no_grad()
+def teacher_log_probs(teacher_hidden, teacher_weight, chunk: int = 4096):
+    """fp32 log-softmax of the teacher head, [N, V]; computed once per micro-batch and
+    shared by every supervised grad step."""
+    teacher_hidden = teacher_hidden.reshape(-1, teacher_hidden.shape[-1])
+    out = torch.empty(teacher_hidden.shape[0], teacher_weight.shape[0], device=teacher_hidden.device,
+                      dtype=torch.float32)
+    for start in range(0, teacher_hidden.shape[0], chunk):
+        logits = F.linear(teacher_hidden[start:start + chunk], teacher_weight).float()
+        out[start:start + chunk] = F.log_softmax(logits, -1)
+    return out
+
+
+def _head_terms_eager(logits, lt, y, kl_coef, ce_coef, dtype):
+    """Per-chunk elementwise work: d loss / d logits (in ``dtype``), CE sum, KL sum."""
+    mask = y != -100
+    log_p = F.log_softmax(logits.float(), -1)
+    p = log_p.exp()
+    onehot = F.one_hot(y.clamp_min(0), logits.shape[-1]).to(p.dtype)
+    ce = -((log_p * onehot).sum(-1) * mask).sum()
+    grad = ce_coef * (p - onehot)
+    kl = logits.new_zeros((), dtype=torch.float32)
+    if lt is not None:
+        pt = lt.exp()
+        kl = ((pt * (lt - log_p)).sum(-1) * mask).sum()
+        grad = grad + kl_coef * (p - pt)
+    return (grad * mask[:, None]).to(dtype), ce, kl
+
+
+def _head_terms_ce_eager(logits, y, ce_coef, dtype):
+    return _head_terms_eager(logits, None, y, 0.0, ce_coef, dtype)
+
+
+_COMPILED = {}
+
+
+def _compiled(name, fn):
+    """torch.compile on CUDA (fuses ~15 memory passes over [chunk, V] into a few); eager elsewhere."""
+    def call(*args):
+        if not args[0].is_cuda:
+            return fn(*args)
+        if name not in _COMPILED:
+            try:
+                _COMPILED[name] = torch.compile(fn, dynamic=False)
+            except Exception:  # pragma: no cover - compile unavailable
+                _COMPILED[name] = fn
+        return _COMPILED[name](*args)
+    return call
+
+
+_head_terms = _compiled('kl', _head_terms_eager)
+_head_terms_ce = _compiled('ce', _head_terms_ce_eager)
+
+
+class _FusedHeadKLCE(torch.autograd.Function):
+    """loss = kl_coef * Σ KL(p_T || p_S) + ce_coef * Σ CE over real targets, through the tied head.
+
+    Gradients w.r.t. hidden and head weight are formed chunk by chunk during forward
+    (d loss / d logits = kl_coef (p_S - p_T) + ce_coef (p_S - onehot)), so neither logits
+    nor their recompute are needed in backward: 3 head matmuls per token instead of 6.
+    """
+
+    @staticmethod
+    def forward(ctx, hidden, weight, labels, teacher_lp, kl_coef, ce_coef, chunk):
+        dtype = _compute_dtype(hidden)
+        flat = hidden.reshape(-1, hidden.shape[-1])
+        labels = labels.reshape(-1)
+        w = weight.to(dtype)
+        grad_h = torch.empty(flat.shape, device=flat.device, dtype=torch.float32)
+        grad_w = torch.zeros(weight.shape, device=weight.device, dtype=torch.float32)
+        ce_total = torch.zeros((), device=flat.device)
+        kl_total = torch.zeros((), device=flat.device)
+        for start in range(0, labels.numel(), chunk):
+            end = min(start + chunk, labels.numel())
+            h = flat[start:end].to(dtype)
+            y = labels[start:end]
+            mask = (y != -100)
+            logits = F.linear(h, w)
+            if teacher_lp is None:
+                grad, ce, kl = _head_terms_ce(logits, y, ce_coef, dtype)
+            else:
+                grad, ce, kl = _head_terms(logits, teacher_lp[start:end], y, kl_coef, ce_coef, dtype)
+            ce_total += ce
+            kl_total += kl
+            grad_h[start:end] = (grad @ w).float()
+            grad_w += (grad.t() @ h).float()
+        ctx.save_for_backward(grad_h, grad_w)
+        ctx.hidden_shape, ctx.hidden_dtype, ctx.weight_dtype = hidden.shape, hidden.dtype, weight.dtype
+        loss = kl_coef * kl_total + ce_coef * ce_total
+        ctx.mark_non_differentiable(ce_total, kl_total)
+        return loss, ce_total, kl_total
+
+    @staticmethod
+    def backward(ctx, grad_loss, _grad_ce, _grad_kl):
+        grad_h, grad_w = ctx.saved_tensors
+        return ((grad_loss * grad_h).reshape(ctx.hidden_shape).to(ctx.hidden_dtype),
+                (grad_loss * grad_w).to(ctx.weight_dtype), None, None, None, None, None)
+
+
+def fused_kl_ce(hidden, weight, labels, teacher_lp=None, kl_coef: float = 1.0, ce_coef: float = 1.0,
+                chunk: int = 4096):
+    """-> (loss, ce_sum, kl_sum). ``loss`` is differentiable; the sums are for logging.
+
+    Temperature 1 only (the plan's setting); ``kl_ce_sums`` remains the general reference.
+    """
+    return _FusedHeadKLCE.apply(hidden, weight, labels, teacher_lp, float(kl_coef), float(ce_coef), chunk)
+
+
+def stage1_loss(model, targets: Dict[int, Dict[str, torch.Tensor]], block_for_layer: Dict[int, str]):
+    """Σ_i MSE(blk_i.mix(blk_i.n1(h_i)), attn_i) / Var(attn_i); returns (loss, per-layer floats)."""
+    blocks = dict(model.named_blocks())
+    total, parts = 0., {}
+    for layer, target in targets.items():
+        block = blocks[block_for_layer[layer]]
+        h = target['h'].to(block.n1.scale.dtype)
+        attn = target['attn'].float()
+        predicted, _ = block.mix(block.n1(h))
+        normalized = F.mse_loss(predicted.float(), attn) / attn.var().clamp_min(1e-12)
+        total = total + normalized
+        parts[layer] = float(normalized.detach())
+    return total, parts
+
+
+def jacobian_fd(model, u: Tuple[torch.Tensor, torch.Tensor], x: torch.Tensor, relative_step: float = 1e-2):
+    """E_ε ||J_Φ ε||^2 / dim with J_Φ ε ≈ (Φ(u + δε) - Φ(u - δε)) / 2δ, δ = step * RMS(u).
+
+    Only first-order autograd is used, so it works through any kernel with a backward.
+    """
+    y, z = (t.detach() for t in u)
+    x = x.detach()
+    ey, ez = torch.randn_like(y), torch.randn_like(z)
+    scale = torch.sqrt((y.float().pow(2).mean() + z.float().pow(2).mean()) / 2).clamp_min(1e-3)
+    delta = float(relative_step * scale)
+    plus_y, plus_z, _ = model.phi(y + delta * ey, z + delta * ez, x)
+    minus_y, minus_z, _ = model.phi(y - delta * ey, z - delta * ez, x)
+    jy = (plus_y - minus_y).float() / (2 * delta)
+    jz = (plus_z - minus_z).float() / (2 * delta)
+    return (jy.pow(2).sum() + jz.pow(2).sum()) / (jy.numel() + jz.numel())
+
+
+@torch.no_grad()
+def sequence_ce(hidden_fn: Callable, weight: torch.Tensor, batches: Iterable, device, chunk: int = 2048) -> float:
+    """Token-weighted CE of ``hidden_fn(ids) @ weight^T`` over (ids, labels) batches."""
+    total, tokens = 0., 0
+    for ids, labels in batches:
+        ids, labels = ids.to(device), labels.to(device)
+        hidden = hidden_fn(ids)
+        ce, _ = kl_ce_sums(hidden.to(weight.dtype), weight, labels, chunk=chunk)
+        total += float(ce)
+        tokens += int((labels != -100).sum())
+    if not tokens:
+        raise ValueError('no real targets')
+    return total / tokens

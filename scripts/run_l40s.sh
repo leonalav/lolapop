@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# The whole Lolapop-EQ L40S session (plan §4), resumable: each step is skipped when its
+# output already exists, and the three training stages resume from their latest checkpoint.
+#
+#   bash scripts/run_l40s.sh                       # CONFIG=configs/l40s_6h.yaml by default
+#
+# Order: preflight convert (12,13) -> G1/G2 parity -> throughput probe (sets budgets)
+#        -> WP5 core sweep -> final convert -> stage 1 -> stage 2 -> stage 3 -> audit (G4-G9).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
+CONFIG=${CONFIG:-configs/l40s_6h.yaml}
+EFFECTIVE=${EFFECTIVE:-configs/l40s_6h.effective.yaml}
+REPORTS=reports/eq
+mkdir -p "$REPORTS" logs checkpoints
+log() { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*" | tee -a logs/run_l40s.log; }
+cfg() { python - "$1" "$2" <<'PY'
+import sys, yaml
+value = yaml.safe_load(open(sys.argv[1]))
+for key in sys.argv[2].split('.'):
+    value = value[key]
+print(value)
+PY
+}
+set_cfg() { python - "$@" <<'PY'
+import sys, yaml
+path, assignments = sys.argv[1], sys.argv[2:]
+config = yaml.safe_load(open(path))
+for item in assignments:
+    key, raw = item.split('=', 1)
+    node, parts = config, key.split('.')
+    for part in parts[:-1]:
+        node = node.setdefault(int(part) if part.isdigit() else part, {})
+    node[parts[-1]] = yaml.safe_load(raw)
+yaml.safe_dump(config, open(path, 'w'), sort_keys=False)
+PY
+}
+
+MANIFEST=$(cfg "$CONFIG" data.manifest)
+if [ ! -f "$MANIFEST" ]; then
+  log "data: preparing 1.2B FineWeb-Edu tokens (CPU; normally done before the session)"
+  python -m src.data.dataset --source fineweb_edu --tokens 1.2B --output-dir "$(dirname "$MANIFEST")"
+fi
+
+# --- WP8 preflight -------------------------------------------------------------------
+if [ ! -f checkpoints/preflight_init.pt ]; then
+  log "preflight: converting SmolLM2-135M with core (12,13)"
+  python scripts/convert_smollm2.py --core 12 13 --manifest "$MANIFEST" \
+    --output checkpoints/preflight_init.pt --report "$REPORTS/preflight_conversion.json"
+fi
+if [ ! -f "$REPORTS/parity.json" ] || ! grep -q '"status": "measured"' "$REPORTS/parity.json"; then
+  log "G1/G2: FLA vs reference scan, bf16 vs fp32"
+  python scripts/parity_fla_delta.py --checkpoint checkpoints/preflight_init.pt --manifest "$MANIFEST" \
+    --output "$REPORTS/parity.json" || { log "G1 FAILED: stop and fix the adapter (no Python scan on GPU)"; exit 1; }
+fi
+if [ ! -f "$EFFECTIVE" ]; then
+  log "throughput probe: measuring tokens/s and setting stage budgets"
+  python scripts/throughput_probe.py --config "$CONFIG" --init checkpoints/preflight_init.pt \
+    --output "$REPORTS/throughput.json" --write-config "$EFFECTIVE"
+  if python -c "import json,sys; sys.exit(0 if json.load(open('$REPORTS/parity.json'))['G2']['passed'] else 1)"; then
+    log "G2 passed: bf16 autocast"
+  else
+    log "G2 FAILED: fp32 with halved budgets (reported)"
+    python - "$EFFECTIVE" <<'PY'
+import sys, yaml
+config = yaml.safe_load(open(sys.argv[1]))
+config['train']['precision'] = 'fp32'
+for stage in config['stages'].values():
+    stage['tokens'] = int(stage['tokens']) // 2
+config.setdefault('provenance', {})['g2_failed'] = 'fp32, budgets halved'
+yaml.safe_dump(config, open(sys.argv[1], 'w'), sort_keys=False)
+PY
+  fi
+fi
+
+# --- WP5 sweep + final conversion --------------------------------------------------------
+if [ ! -f "$REPORTS/layer_sweep.json" ] || ! grep -q '"chosen"' "$REPORTS/layer_sweep.json"; then
+  log "WP5: core-layer sweep"
+  python scripts/layer_sweep.py --config "$EFFECTIVE" --output "$REPORTS/layer_sweep.json"
+fi
+CORE=$(python -c "import json; print(*json.load(open('$REPORTS/layer_sweep.json'))['chosen'])")
+INIT=$(cfg "$EFFECTIVE" model.init)
+if [ ! -f "$INIT" ]; then
+  log "convert: core ($CORE)"
+  python scripts/convert_smollm2.py --core $CORE --manifest "$MANIFEST" --output "$INIT" \
+    --report "$REPORTS/conversion.json"
+fi
+set_cfg "$EFFECTIVE" "model.core=[${CORE// /, }]"
+
+# --- training ------------------------------------------------------------------------
+for STAGE in 1 2 3; do
+  log "stage $STAGE"
+  python -m src.training.distill --config "$EFFECTIVE" --stage "$STAGE" --resume auto \
+    2>&1 | tee -a "logs/stage$STAGE.out"
+done
+
+# --- audit ---------------------------------------------------------------------------
+log "audit: G4-G9"
+set +e
+python scripts/audit_eq.py --config "$EFFECTIVE" --output "$REPORTS/audit.json"
+STATUS=$?
+set -e
+log "audit exit status $STATUS (1 = at least one measured gate failed; see $REPORTS/audit.json)"
+exit $STATUS

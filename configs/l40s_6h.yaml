@@ -1,0 +1,57 @@
+# Lolapop-EQ 6-hour L40S run (plan §4). Token budgets assume the 216M tokens/hour planning
+# figure; scripts/run_l40s.sh rewrites them from the WP8 throughput probe (reports/eq/preflight.json).
+run:
+  name: lolapop-eq-smol
+  output_dir: checkpoints/l40s_6h        # on the persistent volume; holds stage*/ and logs/
+data:
+  manifest: data/fineweb_edu_1p2b/manifest.json
+model:
+  init: checkpoints/converted_init.pt    # written by scripts/convert_smollm2.py --core C C+1
+  core: [12, 13]                         # replaced by the WP5 sweep result
+teacher:
+  donor: HuggingFaceTB/SmolLM2-135M      # stage-1 attention targets (the layers we copied)
+  logits: HuggingFaceTB/SmolLM2-360M     # stage-2/3 KL; fallback to the 135M donor (WP8)
+train:
+  device: cuda
+  precision: bf16
+  seq_len: 2048
+  micro_batch: 4
+  tokens_per_step: 131072
+  kl_chunk: 4096
+  grad_clip: 1.0
+  min_lr_ratio: 0.1
+  checkpoint_minutes: 15
+  eval_interval_steps: 100
+  eval_sequences: 64
+  log_interval_steps: 10
+  seed: 42
+stages:
+  1:
+    tokens: 100M
+    lr: 1.0e-3
+    warmup_fraction: 0.05
+    weight_decay: 0.0
+  2:
+    tokens: 700M
+    lr: 3.0e-4
+    warmup_fraction: 0.02
+    weight_decay: 0.1
+    grad_steps: 2
+    solve_max: 8
+    curriculum_fraction: 0.5
+    lambda_ce: 0.1
+    lambda_fp: 0.1
+    gamma: 0.5
+    gamma_start_fraction: 0.2
+    gamma_every: 4
+    gamma_boost: 1.0
+    eval_iters: [1, 8]
+  3:
+    tokens: 200M
+    lr: 1.0e-4
+    warmup_fraction: 0.02
+    weight_decay: 0.1
+    curriculum_fraction: 0.0
+    gamma_start_fraction: 0.0
+    eval_iters: [1, 8]
+    spike_phases: [[coda], [coda, core], [coda, core, prelude]]
