@@ -584,7 +584,11 @@ class EquilibriumLM(nn.Module):
         self._graphs = {}
 
     def _graphs_usable(self, x):
+        # Softmax-attention cores run eagerly: replaying the captured iterations produced NaN
+        # on some training batches (mixer_ab A_attn_all, steps 42-43) where the eager path stays
+        # finite from the same checkpoint and data.
         return (self.use_cuda_graphs and x.is_cuda and not torch.is_grad_enabled() and self.core[0].fused
+                and not any(blk.attention for blk in self.core)
                 and not any(l.record for blk in (*self.prelude, *self.core, *self.coda) for l in blk.ffn.linears()))
 
     def _graph_key(self, x):
