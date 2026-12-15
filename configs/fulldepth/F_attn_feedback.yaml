@@ -1,0 +1,66 @@
+# Full-depth, function-preserving retrofit: all 30 SmolLM2-135M layers with their softmax
+# attention (prelude 0-19, core 20-21 iterated, coda 22-29), core_mode feedback
+# (y <- core(x + W_fb RMSNorm(y)), W_fb = 0 at init), so training starts exactly at the donor
+# (val CE 2.66). Stage 2 only: KL to SmolLM2-360M + 0.5 CE, low LR for trained weights
+# (the grow84m sweep), feedback weight at 10x LR. No stage 1: nothing was converted.
+#   python scripts/convert_smollm2.py --core 20 21 --prelude $(seq 0 19) --coda-count 8 \
+#     --attention prelude core coda --core-mode feedback --manifest data/fineweb_edu_1p2b/manifest.json \
+#     --output checkpoints/fulldepth/F_attn_feedback/init.pt
+#   python -m src.training.distill --config configs/fulldepth/F_attn_feedback.yaml --stage 2 \
+#     --init checkpoints/fulldepth/F_attn_feedback/init.pt
+run:
+  name: fulldepth-F_attn_feedback
+  output_dir: checkpoints/fulldepth/F_attn_feedback
+data:
+  manifest: data/fineweb_edu_1p2b/manifest.json
+model:
+  init: checkpoints/fulldepth/F_attn_feedback/init.pt
+  core:
+  - 20
+  - 21
+teacher:
+  donor: HuggingFaceTB/SmolLM2-135M
+  logits: HuggingFaceTB/SmolLM2-360M
+train:
+  device: cuda
+  precision: bf16
+  seq_len: 2048
+  micro_batch: 4
+  fused: true
+  cuda_graphs: true
+  tokens_per_step: 131072
+  kl_chunk: 4096
+  grad_clip: 1.0
+  min_lr_ratio: 0.1
+  checkpoint_minutes: 10
+  checkpoint_steps: 0
+  keep_checkpoints: 3
+  max_bad_steps: 3
+  max_rollbacks: 3
+  extend_lr_ratio: 0.3
+  eval_interval_steps: 50
+  eval_sequences: 64
+  log_interval_steps: 10
+  seed: 42
+  lr_scale:
+  - - ^feedback\.
+    - 10.0
+stages:
+  2:
+    tokens: 40M
+    lr: 9.0e-05
+    warmup_fraction: 0.02
+    weight_decay: 0.1
+    grad_steps: 2
+    solve_max: 8
+    curriculum_fraction: 0.0
+    lambda_ce: 0.5
+    lambda_fp: 0.1
+    gamma: 0.5
+    gamma_start_fraction: 0.0
+    gamma_every: 4
+    gamma_boost: 1.0
+    eval_iters:
+    - 1
+    - 3
+    - 8

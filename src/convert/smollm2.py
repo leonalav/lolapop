@@ -38,7 +38,7 @@ PER_LAYER = {
     'mlp.down_proj.weight': ('ffn.down.weight', 'copy'),
 }
 GLOBAL = {'model.embed_tokens.weight': 'embed.weight', 'model.norm.weight': 'final_norm.scale'}
-NEW_PARAMETERS = ('mix.beta.', 'mix.decay.', 'mix.out_norm.', 'inject_norm.', 'f_norm.')
+NEW_PARAMETERS = ('mix.beta.', 'mix.decay.', 'mix.out_norm.', 'inject_norm.', 'f_norm.', 'feedback')
 
 
 def load_donor(repo: str = DONOR_REPO, revision: Optional[str] = None, local_dir=None):

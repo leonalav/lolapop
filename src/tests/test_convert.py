@@ -188,3 +188,37 @@ def test_attention_block_names_are_validated():
         EQConfig(attention_blocks=['middle'])
     config = EQConfig(n_coda=3, attention_blocks=['prelude', 'coda.2'])
     assert config.is_attention('prelude.1') and config.is_attention('coda.2') and not config.is_attention('coda.0')
+
+
+def test_full_depth_feedback_conversion_is_the_donor_at_any_iteration_count():
+    """core_mode='feedback' with every donor layer and softmax attention starts exactly at the
+    donor: W_fb = 0 makes every iterate one plain pass of the core."""
+    hf = tiny_llama(layers=6, seed=2)
+    layer_map = {'prelude': [0, 1, 2], 'core': [3, 4], 'coda': [5]}
+    model, report = convert(donor_config(6), donor_tensors(hf), layer_map,
+                            attention_blocks=['prelude', 'core', 'coda'], core_mode='feedback')
+    assert 'feedback.weight' in report['new_parameters'] and float(model.feedback.weight.detach().abs().max()) == 0
+    ids = torch.randint(0, 101, (2, 24))
+    with torch.no_grad():
+        donor = hf(input_ids=ids).logits
+        for iters in (1, 3, 8):
+            logits, info = model.logits(ids, max_iters=iters, tol=0)
+            torch.testing.assert_close(logits, donor, atol=1e-4, rtol=1e-4)
+        # token-by-token decoding gives the donor's logits too, in both decoding modes
+        for state in (model.init_state(2), model.init_state(2, iterations=3)):
+            outputs = []
+            for t in range(ids.shape[1]):
+                out, state, _ = model.step(ids[:, t], state, None if state.iterations else 3, 0)
+                outputs.append(out)
+            torch.testing.assert_close(torch.stack(outputs, 1), donor, atol=1e-4, rtol=1e-4)
+        assert info['residual_trace'][-1] == 0.0          # already at the fixed point
+    # a nonzero feedback changes the function and is still decoded exactly
+    with torch.no_grad():
+        model.feedback.weight.normal_(std=0.05)
+        parallel, _ = model.logits(ids, max_iters=3, tol=0)
+        state, outputs = model.init_state(2, iterations=3), []
+        for t in range(ids.shape[1]):
+            out, state, _ = model.step(ids[:, t], state)
+            outputs.append(out)
+        assert float((parallel - donor).abs().max()) > 1e-3
+        torch.testing.assert_close(torch.stack(outputs, 1), parallel, atol=1e-4, rtol=1e-4)

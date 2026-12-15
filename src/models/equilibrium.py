@@ -81,6 +81,13 @@ class EQConfig:
     attention_blocks: List[str] = field(default_factory=list)
     attention_window: int = 0
     rope_theta: float = 10000.0
+    # 'yz': Φ(y, z; x) with n_inner z-slots and the inject/f norms (the original design).
+    # 'feedback': function-preserving recurrent depth on the raw residual stream,
+    #     y <- core(x + W_fb · RMSNorm(y)), z unused (kept at 0), no inject/f norms,
+    # with W_fb zero-initialised: every iterate then equals one plain pass of the core, so a
+    # model converted with the donor's full depth starts exactly at the donor's function and
+    # training decides what feeding the previous iterate back adds.
+    core_mode: str = 'yz'
 
     def __post_init__(self):
         if self.d_model % self.num_heads:
@@ -99,6 +106,8 @@ class EQConfig:
                 raise ValueError(f'unknown attention block {name!r}')
         if self.attention_window < 0:
             raise ValueError('attention_window must be >= 0')
+        if self.core_mode not in ('yz', 'feedback'):
+            raise ValueError("core_mode must be 'yz' or 'feedback'")
 
     def is_attention(self, name: str) -> bool:
         """True when block ``name`` ('coda.3') uses softmax attention."""
@@ -109,8 +118,13 @@ class EQConfig:
         return self.d_model // self.num_heads
 
     @property
+    def feedback(self):
+        return self.core_mode == 'feedback'
+
+    @property
     def n_slots(self):
-        return self.n_inner + 1
+        """Core passes (each with its own mixer state) per Φ evaluation."""
+        return 1 if self.feedback else self.n_inner + 1
 
 
 # ----------------------------------------------------------------------------- mixer kernels
@@ -464,6 +478,16 @@ class EquilibriumLM(nn.Module):
         self.f_norm = RMSNorm(config.d_model, config.norm_eps, config.f_scale)
         self.coda = blocks('coda', config.n_coda)
         self.final_norm = RMSNorm(config.d_model, config.norm_eps)
+        if config.feedback:
+            self.feedback_norm = RMSNorm(config.d_model, config.norm_eps)
+            self.feedback = nn.Linear(config.d_model, config.d_model, bias=False)
+            nn.init.zeros_(self.feedback.weight)     # every iterate = one plain core pass at init
+
+    def _inject(self, h):
+        return h if self.config.feedback else self.inject_norm(h)
+
+    def _core_out(self, h):
+        return h if self.config.feedback else self.f_norm(h)
 
     # -- small helpers ---------------------------------------------------------
     @property
@@ -538,17 +562,21 @@ class EquilibriumLM(nn.Module):
         for i, block in enumerate(self.prelude):
             h, s = block(h, None if states is None else states[i], output_state)
             new.append(s)
-        return self.inject_norm(h), new
+        return self._inject(h), new
 
     def f(self, h, states=None, output_state=False):
         new = []
         for i, block in enumerate(self.core):
             h, s = block(h, None if states is None else states[i], output_state)
             new.append(s)
-        return self.f_norm(h), new
+        return self._core_out(h), new
 
     def phi(self, y, z, x, states=None, output_state=False):
         """One Φ evaluation. states: per-slot list of per-block initial states (or None)."""
+        if self.config.feedback:
+            py, s = self.f(x + self.feedback(self.feedback_norm(y)), None if states is None else states[0],
+                           output_state)
+            return py, torch.zeros_like(z), [s]
         n = self.config.n_inner
         new = []
         for slot in range(n):
@@ -791,14 +819,14 @@ class EquilibriumLM(nn.Module):
         for block, s in zip(self.prelude, state.prelude):
             h, s = block.step(h, s)
             prelude.append(s)
-        x = self.inject_norm(h)
+        x = self._inject(h)
 
         def f(h, k, slot):
             out = []
             for block, s in zip(self.core, state.core[k][slot] if exact else state.core[slot]):
                 h, s = block.step(h, s)
                 out.append(s)
-            return self.f_norm(h), out
+            return self._core_out(h), out
 
         y, z = torch.zeros_like(x), torch.zeros_like(x)
         if init_noise:
@@ -810,11 +838,15 @@ class EquilibriumLM(nn.Module):
         iterations, per_iteration = 0, []
         for k in range(max(1, max_iters)):
             candidates = []
-            pz = z
-            for slot in range(c.n_inner):
-                pz, s = f(pz + y + x, k, slot)
-                candidates.append(s)
-            py, s = f(y + pz, k, c.n_inner)
+            if c.feedback:
+                py, s = f(x + self.feedback(self.feedback_norm(y)), k, 0)
+                pz = torch.zeros_like(z)
+            else:
+                pz = z
+                for slot in range(c.n_inner):
+                    pz, s = f(pz + y + x, k, slot)
+                    candidates.append(s)
+                py, s = f(y + pz, k, c.n_inner)
             candidates.append(s)
             per_iteration.append(candidates)
             iterations = k + 1
