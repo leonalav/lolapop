@@ -120,6 +120,31 @@ def _head_terms_ce_eager(logits, y, ce_coef, dtype):
     return _head_terms_eager(logits, None, None, y, 0.0, ce_coef, dtype)
 
 
+def _head_terms_kd_eager(logits, t_logits, y, kl_coef, ce_coef, dtype, temperature, topk):
+    """Distillation variants (``_head_terms_eager`` is the temperature-1, full-vocabulary case).
+
+    KL(p̃_T || p_S) at ``temperature`` T, scaled by T² (Hinton et al.), where p̃_T is the teacher
+    distribution at T, optionally truncated to the teacher's ``topk`` tokens and renormalised, so
+    a small student is not pulled toward the teacher's long tail. CE stays at temperature 1.
+    d/dlogits = kl_coef · T · (softmax(logits/T) − p̃_T) + ce_coef · (p_S − onehot).
+    """
+    mask = y != -100
+    log_p = F.log_softmax(logits.float(), -1)
+    p = log_p.exp()
+    onehot = F.one_hot(y.clamp_min(0), logits.shape[-1]).to(p.dtype)
+    ce = -((log_p * onehot).sum(-1) * mask).sum()
+    lt = F.log_softmax(t_logits.float() / temperature, -1)
+    if topk:
+        values, index = lt.topk(topk, -1)
+        lt = torch.full_like(lt, float('-inf')).scatter(-1, index, values - torch.logsumexp(values, -1, keepdim=True))
+    pt = lt.exp()
+    log_ps = log_p if temperature == 1 else F.log_softmax(logits.float() / temperature, -1)
+    kl_rows = (pt * (lt.clamp_min(-1e30) - log_ps)).sum(-1)          # 0·log 0 = 0 outside the top-k
+    kl = (kl_rows * mask).sum() * temperature ** 2
+    grad = ce_coef * (p - onehot) + kl_coef * temperature * (log_ps.exp() - pt)
+    return (grad * mask[:, None]).to(dtype), ce, kl
+
+
 _COMPILED = {}
 
 
@@ -139,6 +164,7 @@ def _compiled(name, fn):
 
 _head_terms = _compiled('kl', _head_terms_eager)
 _head_terms_ce = _compiled('ce', _head_terms_ce_eager)
+_head_terms_kd = _compiled('kd', _head_terms_kd_eager)
 
 
 class _FusedHeadKLCE(torch.autograd.Function):
@@ -150,7 +176,7 @@ class _FusedHeadKLCE(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, hidden, weight, labels, teacher_lp, kl_coef, ce_coef, chunk):
+    def forward(ctx, hidden, weight, labels, teacher_lp, kl_coef, ce_coef, chunk, temperature=1.0, topk=0):
         dtype = _compute_dtype(hidden)
         flat = hidden.reshape(-1, hidden.shape[-1])
         labels = labels.reshape(-1)
@@ -167,6 +193,9 @@ class _FusedHeadKLCE(torch.autograd.Function):
             logits = F.linear(h, w)
             if teacher_lp is None:
                 grad, ce, kl = _head_terms_ce(logits, y, ce_coef, dtype)
+            elif temperature != 1.0 or topk:
+                grad, ce, kl = _head_terms_kd(logits, teacher_lp[start:end].logits, y, kl_coef, ce_coef, dtype,
+                                              temperature, topk)
             else:
                 targets = teacher_lp[start:end]
                 grad, ce, kl = _head_terms(logits, targets.logits, targets.lse, y, kl_coef, ce_coef, dtype)
@@ -184,16 +213,21 @@ class _FusedHeadKLCE(torch.autograd.Function):
     def backward(ctx, grad_loss, _grad_ce, _grad_kl):
         grad_h, grad_w = ctx.saved_tensors
         return ((grad_loss * grad_h).reshape(ctx.hidden_shape).to(ctx.hidden_dtype),
-                (grad_loss * grad_w).to(ctx.weight_dtype), None, None, None, None, None)
+                (grad_loss * grad_w).to(ctx.weight_dtype), None, None, None, None, None, None, None)
 
 
 def fused_kl_ce(hidden, weight, labels, teacher_lp=None, kl_coef: float = 1.0, ce_coef: float = 1.0,
-                chunk: int = 4096):
+                chunk: int = 4096, temperature: float = 1.0, topk: int = 0):
     """-> (loss, ce_sum, kl_sum). ``loss`` is differentiable; the sums are for logging.
 
-    Temperature 1 only (the plan's setting); ``kl_ce_sums`` remains the general reference.
+    ``temperature`` and ``topk`` select the distillation variant (``_head_terms_kd_eager``);
+    the default (1.0, 0) is the plan's full-vocabulary KL and runs the original kernel unchanged.
+    With a variant, kl_sum is the T²-scaled KL to the (truncated) teacher, i.e. the optimised term.
     """
-    return _FusedHeadKLCE.apply(hidden, weight, labels, teacher_lp, float(kl_coef), float(ce_coef), chunk)
+    if temperature <= 0 or topk < 0:
+        raise ValueError('temperature must be positive and topk nonnegative')
+    return _FusedHeadKLCE.apply(hidden, weight, labels, teacher_lp, float(kl_coef), float(ce_coef), chunk,
+                                float(temperature), int(topk))
 
 
 def stage1_loss(model, targets: Dict[int, Dict[str, torch.Tensor]], block_for_layer: Dict[int, str]):

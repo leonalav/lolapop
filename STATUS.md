@@ -21,7 +21,14 @@ token budget, sets the floor, hence the growth. Unmodified SmolLM2-135M scores C
 New this session: `src/data/mix.py` and `src/data/sources.py` (UltraData-Math, fresh FineWeb-Edu after a base
 manifest, CJK filter), `data.start_fresh` and a math-domain eval in the trainer, per-block
 `train.lr_scale`, `src/convert/grow.py` (function-preserving growth), `scripts/extend_stage.sh`
-(absolute-budget continuation with restarts), `scripts/grow_and_train.sh`.
+(absolute-budget continuation with restarts), `scripts/grow_and_train.sh`. Also: distillation variants in
+the fused head loss (`train.temperature`, `train.kd_topk`; the default stays the original kernel),
+`src/training/sweep.py` (resumable sweep runner) and `scripts/sweep_then_train.sh`.
+
+Why the sweep: the val CE fits from 35–51 evals level off at 5.4–5.6 for the 52M recipe, far above what
+~24M non-embedding parameters should reach. Val CE at 1 iteration ≈ val CE at 8, so iterating the core adds
+almost nothing. The stage-2 peak LR (3e-4, later 9e-5) is low for this size, so the next levers are depth
+(growth), LR, and the distillation objective.
 
 ### Next session runbook (a fresh VM keeps the Modal volume, not the home directory)
 
@@ -30,8 +37,18 @@ cd /workspace/lolapop
 printf 'torch==2.15.0\ntriton==3.9.0\n' > /tmp/pin.txt
 pip install -r requirements-gpu.txt -c /tmp/pin.txt        # numpy, fla-core, transformers, ... (torch is in the image)
 hf auth login                                               # write access to leonidas123/lolapop-eq
-bash scripts/grow_and_train.sh >> logs/run_l40s.console 2>&1 # resumes the 84M run (local or grow84m/ on the Hub)
+bash scripts/sweep_then_train.sh >> logs/run_l40s.console 2>&1
 ```
+
+`sweep_then_train.sh` (about 2 h, then continues training):
+1. Takes the newest grow84m checkpoint, from local storage or `grow84m/` on the Hub.
+2. Runs 30M-token comparisons from that one checkpoint, on identical data (`configs/sweep_grow84m.yaml`):
+   - **LR phase:** peak LR 9e-5 (the current setting), 3e-4, 1e-3 and 2e-3.
+   - **Distillation phase,** on the best LR: `lambda_ce` 0.5, KL temperature 2, and top-50 KL.
+3. Writes `checkpoints/sweeps/grow84m/summary.md` and `best.yaml`.
+4. Continues stage 2 from the same checkpoint with the winning settings. That run uploads under `grow84m_<winner>/`.
+
+To continue the 84M run with its current settings instead, run `bash scripts/grow_and_train.sh`.
 
 `gh` is not in the image: install the release binary to `~/.local/bin`, then `gh auth login` and
 `gh auth setup-git`. The repo-local git identity is kept in `.git/config`. If the volume is lost,

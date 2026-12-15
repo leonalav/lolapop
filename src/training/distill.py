@@ -58,7 +58,8 @@ STAGE_DEFAULTS = {
 TRAIN_DEFAULTS = dict(device='cuda', precision='bf16', micro_batch=16, seq_len=2048, tokens_per_step=131072,
                       kl_chunk=2048, grad_clip=1.0, min_lr_ratio=0.1, checkpoint_minutes=15.0,
                       eval_interval_steps=100, eval_sequences=64, log_interval_steps=10, seed=42,
-                      temperature=1.0, fused=True, cuda_graphs=True,
+                      temperature=1.0, kd_topk=0,          # distillation KL variant (losses.fused_kl_ce)
+                      fused=True, cuda_graphs=True,
                       # robustness / continued training
                       checkpoint_steps=0, keep_checkpoints=3, max_bad_steps=3, max_rollbacks=3,
                       extend_lr_ratio=0.3, extend_warmup_fraction=0.02, shutdown_wait_seconds=60.0,
@@ -338,7 +339,8 @@ class DistillTrainer:
                 for j, (w, hidden) in enumerate(zip(weights, out['hiddens'])):
                     head_loss, ce, kl = fused_kl_ce(hidden, self.model.embed.weight, labels, teacher_lp,
                                                     kl_coef=w / tokens, ce_coef=w * s['lambda_ce'] / tokens,
-                                                    chunk=s['kl_chunk'])
+                                                    chunk=s['kl_chunk'], temperature=s['temperature'],
+                                                    topk=s['kd_topk'])
                     loss = loss + head_loss
                     add(f'kl_step{j}', kl / tokens)
                     add(f'ce_step{j}', ce / tokens)
