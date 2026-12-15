@@ -1,4 +1,52 @@
-# Current status — 2026-12-14
+# Current status — 2026-12-15
+
+## Session 2026-12-15: continued pretraining, math mix, depth growth
+
+Hub repo `leonidas123/lolapop-eq` (private) holds every state below; local copies are on the Modal volume.
+
+| Run | Hub path | Result |
+|---|---|---|
+| Stage 1 (core 20,21) | `stage1/final.pt` | done 12-14 (99.9M tokens) |
+| Stage 2 | `stage2/final.pt` (545.1M tokens) | val CE 6.437 → **5.861** (8 iters), residual 0.011, gap 0.004 |
+| G2 on the trained stage-2 model | `reports/eq/parity_trained.json` | **pass**: bf16 max ΔCE 0.00086 (G1 0.00027) |
+| Stage 3 (spikes), stopped at 78M tokens | `stage3/ckpt_0000596.pt`; local `checkpoints/archive/stage3_on_stage2_545M/` | coda spikes cost ~0.5 nats; **core spikes cost ~4 nats** (val CE 9.84) and iterating then hurt (CE@8 > CE@1, residual 0.053). Paused: stage 2 is the bottleneck |
+| Stage 2 extension, stopped at 694.7M tokens | `stage2/ckpt_0005300.pt` (sha256 `1ded1de5…`) | best val CE **5.808** |
+| Math mix (30% UltraData-Math), from ckpt 5300 | `math30/stage2/` | 400M tokens; FineWeb val CE 5.805 and math CE 5.794 at step 100 |
+| Depth growth 52M → 84M, from the math final | `grow84m/stage2/` | donor layers 2–5 (prelude) + 24–27 (coda); grown logits identical (max abs diff 0.0); starts automatically after the math run |
+
+The training loss is KL(360M teacher) + 0.1·CE. Fitting it across stage 2 gives L ≈ 1.90 + 6.75·T(M tokens)^-0.19,
+which reaches 3.5 at about 2B tokens and 2.5 only at about 340B: at 52M parameters the model, not the
+token budget, sets the floor, hence the growth. Unmodified SmolLM2-135M scores CE 2.66 on the same eval.
+
+New this session: `src/data/mix.py` and `src/data/sources.py` (UltraData-Math, fresh FineWeb-Edu after a base
+manifest, CJK filter), `data.start_fresh` and a math-domain eval in the trainer, per-block
+`train.lr_scale`, `src/convert/grow.py` (function-preserving growth), `scripts/extend_stage.sh`
+(absolute-budget continuation with restarts), `scripts/grow_and_train.sh`.
+
+### Next session runbook (a fresh VM keeps the Modal volume, not the home directory)
+
+```bash
+cd /workspace/lolapop
+printf 'torch==2.15.0\ntriton==3.9.0\n' > /tmp/pin.txt
+pip install -r requirements-gpu.txt -c /tmp/pin.txt        # numpy, fla-core, transformers, ... (torch is in the image)
+hf auth login                                               # write access to leonidas123/lolapop-eq
+bash scripts/grow_and_train.sh >> logs/run_l40s.console 2>&1 # resumes the 84M run (local or grow84m/ on the Hub)
+```
+
+`gh` is not in the image: install the release binary to `~/.local/bin`, then `gh auth login` and
+`gh auth setup-git`. The repo-local git identity is kept in `.git/config`. If the volume is lost,
+`grow_and_train.sh` still resumes from the Hub (`grow84m/stage2/latest.json`), provided
+`data/mix_math30_400m` is rebuilt first:
+`python -m src.data.mix --base data/fineweb_edu_1p2b/manifest.json --output-dir data/mix_math30_400m
+--general-tokens 280M --math L2=50M L3-textbook=25M L3-multistyle=25M L3-qa=20M`. That needs the base
+FineWeb-Edu manifest, so rebuild that first, with the README command. A resume needs the same data hash
+(`060a9300…` for the mix). Both builds use pinned revisions and a seeded shuffle, but rebuild
+determinism is untested, so compare the hash before resuming.
+
+Open items: G3–G9 audit on the grown model, stage 3 redesign (core spikes need a gentler phase-in or
+stay dense), baselines 2 and 3.
+
+## Status as of 2026-12-14
 
 **The pipeline is implemented and tested on CPU. GPU preflight measurements exist. The
 6-hour training run has not been started**, so no trained Lolapop-EQ checkpoint exists yet

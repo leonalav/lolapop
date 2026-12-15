@@ -62,7 +62,9 @@ TRAIN_DEFAULTS = dict(device='cuda', precision='bf16', micro_batch=16, seq_len=2
                       # robustness / continued training
                       checkpoint_steps=0, keep_checkpoints=3, max_bad_steps=3, max_rollbacks=3,
                       extend_lr_ratio=0.3, extend_warmup_fraction=0.02, shutdown_wait_seconds=60.0,
-                      final_wait_minutes=30.0, after_checkpoint_cmd=None)
+                      final_wait_minutes=30.0, after_checkpoint_cmd=None,
+                      # [[regex on parameter name, LR multiplier], ...]; first match wins (e.g. grown blocks)
+                      lr_scale=None)
 PREEMPTED_EXIT_CODE = 75   # EX_TEMPFAIL: state saved on SIGTERM/SIGINT; rerun to continue
 
 
@@ -194,13 +196,23 @@ class DistillTrainer:
         (self.output / 'logs').mkdir(parents=True, exist_ok=True)
         self.log_path = self.output / 'logs' / f'stage{stage}.jsonl'
         data_state = data_state or {}
+        manifest_hash = load_manifest(config['data']['manifest'], verify_bins=False)['data_hash']
+        self.data_switch = None
+        if data_state.get('data_hash') not in (None, manifest_hash):
+            if not config['data'].get('start_fresh'):
+                raise ValueError('checkpoint data cursor belongs to a different manifest '
+                                 '(set data.start_fresh to start this manifest from its first window)')
+            # Continued training on new data (e.g. the math mix): keep the weights, restart the cursor.
+            self.data_switch = {'from_data_hash': data_state['data_hash'], 'to_data_hash': manifest_hash}
+            data_state = {}
         self.data = TrainStream(config['data']['manifest'], s['seq_len'], s['seed'],
                                 data_state.get('cursor', 0), data_state.get('epoch', 0))
-        if data_state.get('data_hash') not in (None, self.data.manifest['data_hash']):
-            raise ValueError('checkpoint data cursor belongs to a different manifest')
         eval_batch = max(1, min(s['micro_batch'], 8))
         self.validation = fixed_windows(config['data']['manifest'], 'validation', s['seq_len'], s['eval_sequences'], eval_batch)
         self.train_probe = fixed_windows(config['data']['manifest'], 'train_probe', s['seq_len'], s['eval_sequences'], eval_batch)
+        self.validation_math = (fixed_windows(config['data']['manifest'], 'validation_math', s['seq_len'],
+                                              s['eval_sequences'], eval_batch)
+                                if 'validation_math' in self.data.manifest['splits'] else None)
         self.teachers = teachers if teachers is not None else {}
         if 'tiny-random' in (config['teacher'].get('donor'), config['teacher'].get('logits')):
             # Seeded, so a later stage in a new process rebuilds the same in-memory donor.
@@ -222,12 +234,18 @@ class DistillTrainer:
             self.model.spike_schedule(s['spike_phases'][0])
         else:
             self.model.spike_schedule([])
-        parameters = [p for p in self.model.parameters() if p.requires_grad]
-        decay = [p for p in parameters if p.ndim >= 2]
-        no_decay = [p for p in parameters if p.ndim < 2]
-        self.optimizer = torch.optim.AdamW([{'params': decay, 'weight_decay': s['weight_decay']},
-                                            {'params': no_decay, 'weight_decay': 0.0}],
-                                           lr=s['lr'], betas=(0.9, 0.95), fused=self.device.type == 'cuda' or None)
+        rules = [(re.compile(pattern), float(scale)) for pattern, scale in (s['lr_scale'] or [])]
+        groups: Dict[tuple, List] = {}
+        for name, parameter in self.model.named_parameters():
+            if not parameter.requires_grad:
+                continue
+            scale = next((value for pattern, value in rules if pattern.search(name)), 1.0)
+            groups.setdefault((parameter.ndim >= 2, scale), []).append(parameter)
+        # Without lr_scale this is the same two groups (decay, no decay) as before, in the same order.
+        self.optimizer = torch.optim.AdamW(
+            [{'params': params, 'weight_decay': s['weight_decay'] if decay else 0.0, 'lr_scale': scale}
+             for (decay, scale), params in sorted(groups.items(), key=lambda item: (item[0][1], not item[0][0]))],
+            lr=s['lr'], betas=(0.9, 0.95), fused=self.device.type == 'cuda' or None)
         self.step = 0
         self.tokens = 0
         self.elapsed = 0.0
@@ -274,7 +292,7 @@ class DistillTrainer:
         s = self.settings
         lr = schedule.lr_segments(self.tokens, self.segments, s['min_lr_ratio'])
         for group in self.optimizer.param_groups:
-            group['lr'] = lr
+            group['lr'] = lr * group.get('lr_scale', 1.0)
         if self.stage == 3:
             self.model.spike_schedule(schedule.spike_phase(self.tokens, s['tokens'], s['spike_phases']))
         self.optimizer.zero_grad(set_to_none=True)
@@ -385,6 +403,8 @@ class DistillTrainer:
                     result[f'val_ce_iters{iters}'], residual = self.ce(self.validation, iters)
                     result[f'val_residual_iters{iters}'] = residual
                     result[f'probe_ce_iters{iters}'], _ = self.ce(self.train_probe, iters)
+                    if self.validation_math is not None:
+                        result[f'val_math_ce_iters{iters}'], _ = self.ce(self.validation_math, iters)
                 top = max(self.settings['eval_iters'])
                 result['gap'] = result[f'val_ce_iters{top}'] - result[f'probe_ce_iters{top}']
                 if self.stage == 3:
@@ -726,6 +746,8 @@ def run_stage(config, stage, init=None, resume=None, max_steps=None, teachers=No
         teachers.setdefault('_tiny_donor', tiny)
     trainer = DistillTrainer(config, stage, model, layer_map, output, teachers, data_state, settings)
     trainer.conversion = conversion
+    if trainer.data_switch and not resume:      # a resumed run is already on the new manifest
+        trainer.log('data_switch', init=str(init), manifest=str(config['data']['manifest']), **trainer.data_switch)
     trainer.hub = hub
     if hub is not None:
         hub.log = trainer.log

@@ -174,8 +174,10 @@ def _finish(stage, output, manifest):
     manifest['data_hash'] = hashlib.sha256(
         json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     (stage / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
-    _publish_files(stage, output, ('train.bin', 'validation.bin', 'train_probe.bin',
-                                   'validation.jsonl', 'train_probe.jsonl', 'manifest.json'))
+    names = []
+    for split in manifest['splits'].values():
+        names += [split['bin']] + ([split['jsonl']] if split.get('jsonl') else [])
+    _publish_files(stage, output, (*names, 'manifest.json'))
     return output / 'manifest.json'
 
 
@@ -334,7 +336,9 @@ def load_manifest(path, verify_bins: bool = True):
     if digest != manifest.get('data_hash'):
         raise ValueError('manifest provenance hash mismatch')
     for name in ('train', 'validation', 'train_probe'):
-        split = manifest['splits'][name]
+        if name not in manifest['splits']:
+            raise ValueError(f'manifest has no {name} split')
+    for name, split in manifest['splits'].items():     # also extra held-out splits (validation_math)
         if verify_bins and _file_sha256(path.parent / split['bin']) != split['sha256']:
             raise ValueError(f'manifest checksum mismatch for {name}')
         if split.get('jsonl') and _file_sha256(path.parent / split['jsonl']) != split['jsonl_sha256']:
