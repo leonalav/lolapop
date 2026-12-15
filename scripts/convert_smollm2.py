@@ -1,6 +1,9 @@
 """Convert SmolLM2-135M into a calibrated Lolapop-EQ initialisation.
 
     python scripts/convert_smollm2.py --core 14 15 --manifest data/fineweb_edu_1p2b/manifest.json
+    # 84M layout with the donor's softmax attention kept in the prelude and coda:
+    python scripts/convert_smollm2.py --core 20 21 --prelude 0 1 2 3 4 5 --coda-count 6 \
+        --attention prelude coda --manifest ... --output checkpoints/....pt
 
 Writes checkpoints/converted_init.pt and reports/eq/conversion.json (mapped tensors,
 calibration RMS, parameter count, and the converted model's CE next to the donor's).
@@ -31,10 +34,11 @@ def validation_batches(manifest_path, count, seq_len, batch_size):
 
 
 def build(core, manifest, device='cuda', calibration_sequences=64, seq_len=512, donor_repo=DONOR_REPO,
-          revision=None, eval_sequences=32):
+          revision=None, eval_sequences=32, prelude=(0, 1), coda_count=2, attention_blocks=(), attention_window=0):
     donor_config, tensors, provenance = load_donor(donor_repo, revision)
-    layer_map = default_layer_map(donor_config, core)
-    model, report = convert(donor_config, tensors, layer_map)
+    layer_map = default_layer_map(donor_config, core, prelude=prelude, coda_count=coda_count)
+    model, report = convert(donor_config, tensors, layer_map, attention_blocks=list(attention_blocks),
+                            attention_window=attention_window)
     donor = Teacher(donor_repo, dtype=torch.float32, device=device, revision=provenance['revision'])
     batches = validation_batches(manifest, calibration_sequences, seq_len, 8)
     report['calibration'] = calibrate(model, lambda ids: donor.hidden_states(ids.to(device)),
@@ -66,11 +70,18 @@ def main(argv=None):
     parser.add_argument('--revision')
     parser.add_argument('--calibration-sequences', type=int, default=64)
     parser.add_argument('--eval-sequences', type=int, default=32)
+    parser.add_argument('--prelude', type=int, nargs='+', default=[0, 1], help='donor layers for the prelude')
+    parser.add_argument('--coda-count', type=int, default=2, help='the last N donor layers form the coda')
+    parser.add_argument('--attention', nargs='*', default=[],
+                        help="blocks that keep the donor's softmax attention: prelude, core, coda or e.g. coda.3")
+    parser.add_argument('--attention-window', type=int, default=0, help='sliding window (0: full causal)')
     args = parser.parse_args(argv)
     if args.core[1] != args.core[0] + 1:
         parser.error('--core takes two consecutive layers')
     model, report = build(args.core, args.manifest, args.device, args.calibration_sequences,
-                          donor_repo=args.donor, revision=args.revision, eval_sequences=args.eval_sequences)
+                          donor_repo=args.donor, revision=args.revision, eval_sequences=args.eval_sequences,
+                          prelude=args.prelude, coda_count=args.coda_count, attention_blocks=args.attention,
+                          attention_window=args.attention_window)
     save_checkpoint(args.output, model, conversion={k: v for k, v in report.items() if k != 'mapping'})
     report['checkpoint'] = str(args.output)
     args.report.parent.mkdir(parents=True, exist_ok=True)

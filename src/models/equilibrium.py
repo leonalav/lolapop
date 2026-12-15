@@ -16,7 +16,9 @@ Mixer (per head, q/k L2-normalised, q pre-scaled by D^-1/2, β ∈ (0,1), α = e
     S_t = α_t S_{t-1} + β_t k_t (v_t - (α_t S_{t-1})^T k_t)^T      S ∈ R^{K×V}
     o_t = S_t^T q_t
 
-identical to fla-core 0.6.1 ``naive_recurrent_gated_delta_rule``. The CUDA kernel
+identical to fla-core 0.6.1 ``naive_recurrent_gated_delta_rule``.
+Any block named in ``EQConfig.attention_blocks`` instead keeps the donor's causal softmax
+attention with RoPE (optionally a sliding window); its state is a KV cache. The CUDA kernel
 call is ``chunk_gated_delta_rule(q, k, v, g, beta, scale=1.0, initial_state,
 output_final_state)`` with ``g = log α`` (log space), ``beta`` post-sigmoid, q/k
 normalised outside the kernel, state layout [N, H, K, V] in fp32 (verified against
@@ -72,6 +74,13 @@ class EQConfig:
     bos_id: int = 0
     eos_id: int = 0
     init_std: float = 0.02
+    # Blocks whose mixer is causal softmax attention with RoPE (the donor's own attention)
+    # instead of the gated delta rule: group names ('prelude', 'core', 'coda') or block names
+    # ('coda.3'). Their recurrent state is a KV cache; attention_window > 0 keeps only the last
+    # attention_window positions (sliding window), 0 attends to the whole prefix.
+    attention_blocks: List[str] = field(default_factory=list)
+    attention_window: int = 0
+    rope_theta: float = 10000.0
 
     def __post_init__(self):
         if self.d_model % self.num_heads:
@@ -82,6 +91,18 @@ class EQConfig:
             raise ValueError('need n_core >= 1, n_inner >= 1 and nonnegative prelude/coda')
         if self.backend not in ('auto', 'fla', 'reference'):
             raise ValueError("backend must be 'auto', 'fla' or 'reference'")
+        self.attention_blocks = list(self.attention_blocks)
+        counts = {'prelude': self.n_prelude, 'core': self.n_core, 'coda': self.n_coda}
+        for name in self.attention_blocks:
+            group, _, index = name.partition('.')
+            if group not in counts or (index and not (index.isdigit() and int(index) < counts[group])):
+                raise ValueError(f'unknown attention block {name!r}')
+        if self.attention_window < 0:
+            raise ValueError('attention_window must be >= 0')
+
+    def is_attention(self, name: str) -> bool:
+        """True when block ``name`` ('coda.3') uses softmax attention."""
+        return name in self.attention_blocks or name.split('.')[0] in self.attention_blocks
 
     @property
     def head_dim(self):
@@ -209,6 +230,94 @@ class GatedDeltaMixer(nn.Module):
             o, new = delta_rule_step(q, k, v, g, beta, state)
         return self._output(o), new
 
+    def empty_state(self, batch_size, device):
+        return torch.zeros(batch_size, self.num_heads, self.head_dim, self.head_dim, device=device,
+                           dtype=torch.float32)
+
+
+# ----------------------------------------------------------------------------- softmax attention
+
+@dataclass
+class KVCache:
+    """Attention state: post-RoPE keys and values [B, H, S, D] of the last S positions, and the
+    absolute position of the next token. Never modified in place."""
+    k: torch.Tensor
+    v: torch.Tensor
+    position: int = 0
+
+    def tensors(self):
+        yield self.k
+        yield self.v
+
+
+def rope_tables(positions: torch.Tensor, head_dim: int, theta: float):
+    """HF Llama rotary tables (cat(freqs, freqs) layout), fp32. positions [T] -> cos, sin [T, D]."""
+    inv = 1.0 / (theta ** (torch.arange(0, head_dim, 2, device=positions.device, dtype=torch.float32) / head_dim))
+    freqs = positions.float()[:, None] * inv[None]
+    emb = torch.cat([freqs, freqs], -1)
+    return emb.cos(), emb.sin()
+
+
+def apply_rope(x, cos, sin):
+    """x [B, H, T, D]; HF ``q * cos + rotate_half(q) * sin`` in the input dtype."""
+    half = x.shape[-1] // 2
+    rotated = torch.cat([-x[..., half:], x[..., :half]], -1)
+    return x * cos.to(x.dtype) + rotated * sin.to(x.dtype)
+
+
+class SoftmaxAttentionMixer(nn.Module):
+    """Causal softmax attention with RoPE, the donor's own mixer (q/k/v/o copied, GQA KV heads
+    expanded to one per query head). Optional sliding window. State: a KVCache."""
+
+    def __init__(self, config: EQConfig):
+        super().__init__()
+        d, H = config.d_model, config.num_heads
+        self.num_heads, self.head_dim = H, config.head_dim
+        self.window, self.theta = config.attention_window, config.rope_theta
+        self.q = nn.Linear(d, d, bias=False)
+        self.k = nn.Linear(d, d, bias=False)
+        self.v = nn.Linear(d, d, bias=False)
+        self.o = nn.Linear(d, d, bias=False)
+        for layer in (self.q, self.k, self.v, self.o):
+            nn.init.normal_(layer.weight, std=config.init_std)
+
+    def empty_state(self, batch_size, device):
+        empty = torch.zeros(batch_size, self.num_heads, 0, self.head_dim, device=device)
+        return KVCache(empty, empty, 0)
+
+    def forward(self, x, state: Optional[KVCache] = None, output_state=False):
+        """x [B,T,d], continuing after ``state`` -> (out [B,T,d], new KVCache or None)."""
+        B, T, _ = x.shape
+        heads = lambda t: t.view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
+        q, k, v = heads(self.q(x)), heads(self.k(x)), heads(self.v(x))
+        offset = 0 if state is None else state.position
+        positions = torch.arange(offset, offset + T, device=x.device)
+        cos, sin = rope_tables(positions, self.head_dim, self.theta)
+        q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+        if state is not None and state.k.shape[2]:
+            k = torch.cat([state.k.to(k.dtype), k], 2)
+            v = torch.cat([state.v.to(v.dtype), v], 2)
+        past = k.shape[2] - T
+        if past == 0 and not self.window:
+            o = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        else:
+            key_positions = torch.arange(offset - past, offset + T, device=x.device)
+            mask = key_positions[None, :] <= positions[:, None]
+            if self.window:
+                mask &= key_positions[None, :] > positions[:, None] - self.window
+            o = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        out = self.o(o.transpose(1, 2).reshape(B, T, -1))
+        new = None
+        if output_state:
+            keep = slice(-self.window, None) if self.window else slice(None)
+            new = KVCache(k[:, :, keep], v[:, :, keep], offset + T)
+        return out, new
+
+    def step(self, x, state: KVCache):
+        """x [B,d] -> (out [B,d], new KVCache). ``state`` is not modified."""
+        out, new = self.forward(x[:, None], state, output_state=True)
+        return out[:, 0], new
+
 
 def decay_bias(num_heads, half_life_min, half_life_max):
     """Per-head bias b with α = σ(b) = 2^(-1/half_life); half-lives geometric in [min, max]."""
@@ -260,12 +369,14 @@ class SwiGLU(nn.Module):
 
 
 class Block(nn.Module):
-    """Pre-norm residual block: h + mix(n1(h)), then h + ffn(n2(h))."""
+    """Pre-norm residual block: h + mix(n1(h)), then h + ffn(n2(h)). The mixer is the gated
+    delta rule, or softmax attention when ``attention`` (EQConfig.attention_blocks)."""
 
-    def __init__(self, config: EQConfig):
+    def __init__(self, config: EQConfig, attention: bool = False):
         super().__init__()
+        self.attention = attention
         self.n1 = RMSNorm(config.d_model, eps=config.norm_eps)
-        self.mix = GatedDeltaMixer(config)
+        self.mix = SoftmaxAttentionMixer(config) if attention else GatedDeltaMixer(config)
         self.n2 = RMSNorm(config.d_model, eps=config.norm_eps)
         self.ffn = SwiGLU(config)
 
@@ -279,6 +390,8 @@ class Block(nn.Module):
         return h + self.ffn(self.n2(h)), state
 
     def _fusable(self):
+        if self.attention:          # the fused kernels implement the delta-rule projection only
+            return False
         flags = {l.quantize for l in self.ffn.linears()}
         return len(flags) == 1 and not any(l.record for l in self.ffn.linears())
 
@@ -305,7 +418,8 @@ class Block(nn.Module):
 
 @dataclass
 class EQState:
-    """Committed recurrent state; every tensor [B, H, K, V] fp32.
+    """Committed recurrent state: per block a delta-rule state [B, H, K, V] fp32, or a KVCache
+    for softmax-attention blocks (which grows with the context, up to attention_window).
 
     Fixed-point mode (``iterations`` None): core[slot][block], read by every iteration and
     replaced by the last one. Exact mode (``iterations`` = K): core[k][slot][block], one state
@@ -323,10 +437,12 @@ class EQState:
         return self.core if self.iterations is None else [slot for it in self.core for slot in it]
 
     def tensors(self):
-        yield from self.prelude
-        for slot in self.core_slots():
-            yield from slot
-        yield from self.coda
+        blocks = list(self.prelude) + [s for slot in self.core_slots() for s in slot] + list(self.coda)
+        for state in blocks:
+            if isinstance(state, KVCache):
+                yield from state.tensors()
+            else:
+                yield state
 
     @property
     def nbytes(self):
@@ -341,11 +457,12 @@ class EquilibriumLM(nn.Module):
         self.config = config
         self.embed = nn.Embedding(config.vocab_size, config.d_model)
         nn.init.normal_(self.embed.weight, std=config.init_std)
-        self.prelude = nn.ModuleList(Block(config) for _ in range(config.n_prelude))
+        blocks = lambda group, n: nn.ModuleList(Block(config, config.is_attention(f'{group}.{i}')) for i in range(n))
+        self.prelude = blocks('prelude', config.n_prelude)
         self.inject_norm = RMSNorm(config.d_model, config.norm_eps, config.inject_scale)
-        self.core = nn.ModuleList(Block(config) for _ in range(config.n_core))
+        self.core = blocks('core', config.n_core)
         self.f_norm = RMSNorm(config.d_model, config.norm_eps, config.f_scale)
-        self.coda = nn.ModuleList(Block(config) for _ in range(config.n_coda))
+        self.coda = blocks('coda', config.n_coda)
         self.final_norm = RMSNorm(config.d_model, config.norm_eps)
 
     # -- small helpers ---------------------------------------------------------
@@ -618,12 +735,11 @@ class EquilibriumLM(nn.Module):
         if iterations is not None and iterations < 1:
             raise ValueError('exact mode needs iterations >= 1')
         c = self.config
-        zeros = lambda: torch.zeros(batch_size, c.num_heads, c.head_dim, c.head_dim,
-                                    device=device, dtype=torch.float32)
-        core = lambda: [[zeros() for _ in range(c.n_core)] for _ in range(c.n_slots)]
-        return EQState(prelude=[zeros() for _ in range(c.n_prelude)],
+        empty = lambda blocks: [block.mix.empty_state(batch_size, device) for block in blocks]
+        core = lambda: [empty(self.core) for _ in range(c.n_slots)]
+        return EQState(prelude=empty(self.prelude),
                        core=core() if iterations is None else [core() for _ in range(iterations)],
-                       coda=[zeros() for _ in range(c.n_coda)], iterations=iterations)
+                       coda=empty(self.coda), iterations=iterations)
 
     @staticmethod
     def _exact_iters(state: EQState, max_iters):

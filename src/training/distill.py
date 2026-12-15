@@ -206,6 +206,10 @@ class DistillTrainer:
         self.layer_map = layer_map
         self.block_for_layer = {layer: f'{group}.{i}' for group in ('prelude', 'core', 'coda')
                                 for i, layer in enumerate(layer_map[group])}
+        # Stage-1 attention transfer only trains delta-rule mixers; softmax-attention blocks are
+        # already the donor's attention.
+        self.stage1_layers = {layer: name for layer, name in self.block_for_layer.items()
+                              if not model.config.is_attention(name)}
         self.output = Path(output_dir)
         self.stage_dir = self.output / f'stage{stage}'
         self.stage_dir.mkdir(parents=True, exist_ok=True)
@@ -354,9 +358,9 @@ class DistillTrainer:
                 ids, labels = ids.pin_memory(), labels.pin_memory()
             ids, labels = ids.to(self.device, non_blocking=True), labels.to(self.device, non_blocking=True)
             if self.stage == 1:
-                targets = self.donor.attention_targets(ids, self.block_for_layer)
+                targets = self.donor.attention_targets(ids, self.stage1_layers)
                 with self.autocast():
-                    loss, parts = stage1_loss(self.model, targets, self.block_for_layer)
+                    loss, parts = stage1_loss(self.model, targets, self.stage1_layers)
                 for layer, value in parts.items():
                     add(f'nmse_layer{layer}', value)
                 (loss / s['grad_accum']).backward()
@@ -431,9 +435,9 @@ class DistillTrainer:
             if self.stage == 1:
                 per_layer: Dict[int, float] = {}
                 for ids, _ in self.validation:
-                    targets = self.donor.attention_targets(ids.to(self.device), self.block_for_layer)
+                    targets = self.donor.attention_targets(ids.to(self.device), self.stage1_layers)
                     with self.autocast():
-                        _, parts = stage1_loss(self.model, targets, self.block_for_layer)
+                        _, parts = stage1_loss(self.model, targets, self.stage1_layers)
                     for layer, value in parts.items():
                         per_layer[layer] = per_layer.get(layer, 0.) + float(value) / len(self.validation)
                 result['heldout_nmse'] = {str(k): v for k, v in sorted(per_layer.items())}

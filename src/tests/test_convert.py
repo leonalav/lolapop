@@ -131,3 +131,60 @@ def test_teacher_hooks_shapes_and_frozen():
         h1 = targets[0]['h'] + targets[0]['attn']
         h1 = h1 + layer.mlp(layer.post_attention_layernorm(h1))
     torch.testing.assert_close(h1, teacher.hidden_states(ids)[1], atol=1e-5, rtol=1e-5)
+
+
+# --------------------------------------------------------------------------- softmax-attention blocks
+
+def test_attention_blocks_reproduce_donor_layers_exactly():
+    """Prelude/coda blocks that keep the donor's softmax attention are exact copies of the donor
+    layers: the prelude output equals the donor's residual stream after the same layers."""
+    hf = tiny_llama(layers=6, seed=1)
+    tensors = donor_tensors(hf)
+    layer_map = {'prelude': [0, 1, 2], 'core': [3, 4], 'coda': [5]}
+    model, report = convert(donor_config(6), tensors, layer_map, attention_blocks=['prelude', 'coda'])
+    assert model.config.rope_theta == 10000.0
+    assert not any('prelude' in k or 'coda' in k for k in report['new_parameters'])   # nothing new to learn
+    ids = torch.randint(0, 101, (2, 40))
+    with torch.no_grad():
+        hidden = hf.model(input_ids=ids, output_hidden_states=True).hidden_states
+        h = model.embed(ids)
+        for block in model.prelude:
+            h, _ = block(h)
+        torch.testing.assert_close(h, hidden[3], atol=1e-5, rtol=1e-5)
+        # the coda block applied to the donor's stream entering layer 5 gives the donor's layer-5 output
+        out, _ = model.coda[0](hidden[5])
+        reference = hf.model.layers[5](hidden[5], position_embeddings=hf.model.rotary_emb(hidden[5], torch.arange(40)[None]))
+        reference = reference[0] if isinstance(reference, tuple) else reference
+        torch.testing.assert_close(out, reference, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize('window', [0, 5])
+def test_attention_state_continues_exactly_across_chunks_and_steps(window):
+    from src.models.equilibrium import EQConfig, EquilibriumLM
+    torch.manual_seed(0)
+    model = EquilibriumLM(EQConfig(vocab_size=97, d_model=32, num_heads=2, d_ff=48, damping=0.5,
+                                   attention_blocks=['prelude', 'core', 'coda.1'], attention_window=window)).eval()
+    ids = torch.randint(0, 97, (2, 17))
+    with torch.no_grad():
+        for iters in (1, 3):
+            parallel, _ = model.logits(ids, max_iters=iters, tol=0)
+            state = model.init_state(2, iterations=iters)
+            out, state, _ = model.prefill(ids[:, :6], state)
+            _, state, _ = model.prefill(ids[:, 6:11], state)
+            outputs = []
+            for t in range(11, 17):
+                out, state, _ = model.step(ids[:, t], state)
+                outputs.append(out)
+            torch.testing.assert_close(torch.stack(outputs, 1), parallel[:, 11:], atol=1e-5, rtol=0)
+            cache = state.prelude[0]
+            assert cache.position == 17 and cache.k.shape[2] == (window or 17)
+
+
+def test_attention_block_names_are_validated():
+    from src.models.equilibrium import EQConfig
+    with pytest.raises(ValueError, match='unknown attention block'):
+        EQConfig(attention_blocks=['coda.9'])
+    with pytest.raises(ValueError, match='unknown attention block'):
+        EQConfig(attention_blocks=['middle'])
+    config = EQConfig(n_coda=3, attention_blocks=['prelude', 'coda.2'])
+    assert config.is_attention('prelude.1') and config.is_attention('coda.2') and not config.is_attention('coda.0')

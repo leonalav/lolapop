@@ -9,7 +9,9 @@ k/v projections expand the donor's grouped KV heads to one head per query head b
 ``repeat_interleave`` over the head axis, matching HF ``repeat_kv`` (KV head j serves
 query heads j*r .. j*r + r - 1). The new parameters (β, decay, per-head out_norm,
 inject_norm, f_norm) keep the EQ initialisation; inject/f norm scales are then set
-by ``calibrate``.
+by ``calibrate``. Blocks named in ``attention_blocks`` (an EQConfig override) keep the donor's
+softmax attention with its RoPE (rope_theta from the donor config), so they start as exact
+copies of the donor layers; they have no new mixer parameters.
 """
 from __future__ import annotations
 
@@ -89,7 +91,8 @@ def eq_config_from_donor(donor: Dict, layer_map: Dict[str, Sequence[int]], **ove
                   num_heads=donor['num_attention_heads'], d_ff=donor['intermediate_size'],
                   norm_eps=donor['rms_norm_eps'], n_prelude=len(layer_map['prelude']),
                   n_core=len(layer_map['core']), n_coda=len(layer_map['coda']),
-                  bos_id=donor['bos_token_id'], eos_id=donor['eos_token_id'])
+                  bos_id=donor['bos_token_id'], eos_id=donor['eos_token_id'],
+                  rope_theta=float(donor.get('rope_theta', 10000.0)))
     values.update(overrides)
     return EQConfig(**values)
 
