@@ -1,0 +1,31 @@
+# LR sweep, then distillation variants, for the 84M grown model (python -m src.training.sweep --spec ...).
+# Every variant starts from the newest grow84m checkpoint (local, else the Hub) with the same data
+# windows and trains `tokens`; the winner by FineWeb-Edu val CE (8 iterations) goes to best.yaml.
+# Cost: about 17 min per variant at the ~35k tokens/s expected for 84M (unmeasured), so ~2 h for 7.
+base_config: configs/l40s_6h.grow84m.yaml
+init: latest
+output_dir: checkpoints/sweeps/grow84m
+tokens: 30000000
+metric: val_ce_iters8
+settings:
+  train.eval_interval_steps: 100
+phases:
+  - name: lr                       # peak LR; trained blocks vs grown blocks (train.lr_scale)
+    variants:
+      - name: lr9e-5               # control: the running grow84m settings (grown blocks at 3x)
+        overrides: {stages.2.lr: 9.0e-5}
+      - name: lr3e-4               # the original stage-2 peak (grown blocks at 9e-4)
+        overrides: {stages.2.lr: 3.0e-4}
+      - name: lr1e-3               # uniform
+        overrides: {stages.2.lr: 1.0e-3, train.lr_scale: null}
+      - name: lr2e-3               # uniform
+        overrides: {stages.2.lr: 2.0e-3, train.lr_scale: null}
+  - name: distill                  # on top of the best LR (its run is the control)
+    from_best: true
+    variants:
+      - name: ce0.5                # more weight on the data CE (was 0.1)
+        overrides: {stages.2.lambda_ce: 0.5}
+      - name: T2                   # KL at temperature 2 (scaled by T^2)
+        overrides: {train.temperature: 2.0}
+      - name: top50                # KL to the teacher's top-50 tokens, renormalised
+        overrides: {train.kd_topk: 50}
