@@ -5,9 +5,10 @@
 
 Every variant starts from the same checkpoint (weights + data cursor, fresh optimizer) and trains
 the same number of tokens on the same windows, so their final held-out CE is directly comparable.
-Phases run in order; a phase with ``from_best: true`` applies its overrides on top of the previous
-phase's winner. Each variant runs in its own process (GPU memory, compile caches) and is skipped once
-its final.pt exists, so an interrupted sweep continues where it stopped. The result is
+Phases run in order; a phase with ``from_best: true`` applies its overrides on top of the best variant
+so far (any earlier phase). Each variant runs in its own process (GPU memory, compile caches) and is
+skipped once its final.pt exists with the same settings (changed settings retrain it, keeping the old
+run aside), so an interrupted sweep continues where it stopped. The result is
 ``summary.json`` / ``summary.md`` plus ``best.yaml``: the base config with the winning overrides, ready
 for ``scripts/extend_stage.sh`` (CONFIG=best.yaml INIT=<the sweep's init>).
 
@@ -92,9 +93,14 @@ def final_eval(output: Path) -> Dict:
 
 
 def run_variant(name: str, config: Dict, init: Path, output: Path, python=sys.executable) -> Dict:
-    output.mkdir(parents=True, exist_ok=True)
     path = output / 'config.yaml'
-    path.write_text(yaml.safe_dump(config, sort_keys=False))
+    text = yaml.safe_dump(config, sort_keys=False)
+    if path.exists() and path.read_text() != text:
+        # Same name, different settings (e.g. a distillation variant whose base LR changed after
+        # new LR variants were added): keep the old run aside and train this one fresh.
+        output.rename(output.with_name(f"{output.name}.stale-{time.strftime('%Y%m%d-%H%M%S')}"))
+    output.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
     if not (output / 'stage2' / 'final.pt').exists():
         started = time.time()
         command = [python, '-m', 'src.training.distill', '--config', str(path), '--stage', '2',
@@ -140,7 +146,7 @@ def run_sweep(spec: Dict, plan_only=False, runner=run_variant) -> Dict:
             (sweep_dir / 'summary.json').write_text(json.dumps(results, indent=1, default=str) + '\n')
             (sweep_dir / 'summary.md').write_text(summarize(results, metric))
             print(json.dumps({k: result.get(k) for k in ('phase', 'name', 'status', metric)}), flush=True)
-        scored = [r for r in phase_results if isinstance(r.get(metric), (int, float))]
+        scored = [r for r in results if isinstance(r.get(metric), (int, float))]   # best so far, any phase
         if scored:
             best_overrides = min(scored, key=lambda r: r[metric])['overrides']
     if plan_only:

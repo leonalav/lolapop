@@ -65,7 +65,10 @@ TRAIN_DEFAULTS = dict(device='cuda', precision='bf16', micro_batch=16, seq_len=2
                       extend_lr_ratio=0.3, extend_warmup_fraction=0.02, shutdown_wait_seconds=60.0,
                       final_wait_minutes=30.0, after_checkpoint_cmd=None,
                       # [[regex on parameter name, LR multiplier], ...]; first match wins (e.g. grown blocks)
-                      lr_scale=None)
+                      lr_scale=None,
+                      # layer-wise distillation (stage 2/3): normalised MSE between prelude/coda block
+                      # outputs and the donor's residual stream after the same donor layer
+                      lambda_hidden=0.0, hidden_blocks=('prelude', 'coda'))
 PREEMPTED_EXIT_CODE = 75   # EX_TEMPFAIL: state saved on SIGTERM/SIGINT; rerun to continue
 
 
@@ -153,6 +156,18 @@ def build_tiny_donor(vocab_size: int, layers: int = 6, hidden: int = 32, seed: i
     return transformers.LlamaForCausalLM(config).float().eval()
 
 
+def hidden_match_loss(student: torch.Tensor, target: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Scale-free hidden-state distance: both streams RMS-normalised per token, then the difference
+    standardised per channel by the target's spread, so the calibrated inject/f norm scales and the
+    donor's massive-activation channels do not dominate. 0 when the directions match."""
+    def unit(h):
+        h = h.float()
+        return h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + eps)
+    s, t = unit(student), unit(target.detach())
+    spread = t.reshape(-1, t.shape[-1]).std(0).clamp_min(1e-3)
+    return ((s - t) / spread).pow(2).mean()
+
+
 def load_teacher(spec, device, dtype, cache: Dict):
     """spec: HF repo id, or 'tiny-random' (CPU smoke)."""
     from src.models.teacher import Teacher
@@ -231,6 +246,23 @@ class DistillTrainer:
             self.model.unfreeze()
             if self.teacher.vocab_size != self.model.config.vocab_size:
                 raise ValueError('teacher and student vocabularies differ; token-level KL needs the same tokenizer')
+        self.hidden_targets = {}
+        if stage > 1 and s['lambda_hidden']:
+            self.donor = load_teacher(config['teacher'].get('donor', 'HuggingFaceTB/SmolLM2-135M'),
+                                      self.device, teacher_dtype, self.teachers)
+            groups = set(s['hidden_blocks'])
+            # donor layer L's output is hidden_states[L + 1]; the core is iterated, so it is not matched
+            self.hidden_targets = {name: layer + 1 for layer, name in self.block_for_layer.items()
+                                   if name.split('.')[0] in groups and name.split('.')[0] != 'core'}
+            blocks = dict(self.model.named_blocks())
+            self._captured: Dict[str, torch.Tensor] = {}
+
+            def capture(name):
+                def hook(module, args, output):
+                    self._captured[name] = output[0] if isinstance(output, tuple) else output
+                return hook
+            for name in self.hidden_targets:
+                blocks[name].register_forward_hook(capture(name))
         if stage == 3:
             self.model.spike_schedule(s['spike_phases'][0])
         else:
@@ -332,10 +364,17 @@ class DistillTrainer:
                 continue
             # Teacher targets once per micro-batch, shared by every supervised grad step.
             teacher_lp = teacher_log_probs(self.teacher.final_hidden(ids), self.teacher.head_weight(), s['kl_chunk'])
+            donor_hidden = self.donor.hidden_states(ids) if self.hidden_targets else None
             with self.autocast():
                 out = self.model(ids, n_solve=n_solve, grad_steps=s['grad_steps'])
                 weights = step_weights(len(out['hiddens']))
                 loss = 0.
+                if self.hidden_targets:      # coda captures are from the last grad step (final iterate)
+                    terms = [hidden_match_loss(self._captured[name], donor_hidden[index])
+                             for name, index in self.hidden_targets.items()]
+                    hidden_loss = torch.stack(terms).mean()
+                    loss = loss + s['lambda_hidden'] * hidden_loss
+                    add('hidden', hidden_loss)
                 for j, (w, hidden) in enumerate(zip(weights, out['hiddens'])):
                     head_loss, ce, kl = fused_kl_ce(hidden, self.model.embed.weight, labels, teacher_lp,
                                                     kl_coef=w / tokens, ce_coef=w * s['lambda_ce'] / tokens,

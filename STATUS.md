@@ -60,6 +60,33 @@ FineWeb-Edu manifest, so rebuild that first, with the README command. A resume n
 (`060a9300…` for the mix). Both builds use pinned revisions and a seeded shuffle, but rebuild
 determinism is untested, so compare the hash before resuming.
 
+### Architecture work in progress (unmerged, on the volume)
+
+**Sweep status at shutdown:**
+- LR phase: 9e-5 won among 9e-5 / 3e-4 / 1e-3 / 2e-3 (5.701 / 5.721 / 5.906 / 6.473), so 5e-5 and 3e-5 were added.
+- `ce0.5` is paused at 13.4M tokens and resumes next session.
+- T2 and top50 haven't run yet.
+- The continuation budget is now 150M tokens.
+- Changed settings now force a variant to retrain; the old run is kept aside.
+
+**(3) Layer-wise distillation is implemented and CPU-tested, but not yet run on the GPU.** Turn it on with `train.lambda_hidden` > 0 (default 0, off):
+- It matches each prelude and coda block's output to SmolLM2-135M's residual stream after the same donor layer, using the layer map.
+- Both streams are RMS-normalised per token, then standardised per channel (`hidden_match_loss`).
+- The core is iterated, so it is not matched.
+- It costs one 135M donor forward per micro-batch.
+- First GPU check: a 20M-token sweep variant with `train.lambda_hidden: 0.1`, against the 9e-5 control.
+
+**(1) Hybrid mixer is planned, not started.** Convert 1–2 prelude/coda blocks to sliding-window softmax attention. It touches:
+- `Block`/`GatedDeltaMixer` (a mixer type per block);
+- `fused.py`, which needs a non-fused fallback for attention blocks;
+- the recurrent inference state, where a W-token KV window replaces the O(1) delta-rule state for those blocks;
+- `convert_smollm2.py`, which copies q/k/v/o with RoPE;
+- the G9 parity test.
+
+The donor's attention weights are used directly, so those layers start as the original layers within the window. They stay out of the iterated core, which keeps the fixed-point solve unchanged.
+
+**Iterations must stay useful.** Neither dropping nor shrinking the core is an option. Track CE(1 it.) − CE(8 it.): it was 0.00 at the stage-2 end and 0.03 on the grown model.
+
 Open items: G3–G9 audit on the grown model, stage 3 redesign (core spikes need a gentler phase-in or
 stay dense), baselines 2 and 3.
 

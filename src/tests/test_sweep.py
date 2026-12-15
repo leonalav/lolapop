@@ -125,3 +125,18 @@ def test_run_variant_trains_in_a_subprocess_and_skips_when_done(base, tmp_path):
     first = (output / 'stage2' / 'final.pt').stat().st_mtime
     assert run_variant('v', cfg, init, output)['status'] == 'done'
     assert (output / 'stage2' / 'final.pt').stat().st_mtime == first             # not retrained
+
+
+def test_changed_settings_retrain_a_variant_and_keep_the_old_run(base, tmp_path):  # noqa: F811
+    from src.training.sweep import run_variant
+    _, config, teachers = base
+    trained = with_output(config, tmp_path / 'trained')
+    run_stage(trained, 2, teachers=teachers)
+    init = Path(trained['run']['output_dir']) / 'stage2' / 'final.pt'
+    output = tmp_path / 'variant'
+    assert run_variant('v', variant_config(trained, output, 256, {'stages.2.lr': 1e-3}), init, output)['status'] == 'done'
+    changed = variant_config(trained, output, 256, {'stages.2.lr': 3e-4})
+    assert run_variant('v', changed, init, output)['status'] == 'done'
+    assert yaml.safe_load((output / 'config.yaml').read_text())['stages'][2]['lr'] == 3e-4
+    stale = list(tmp_path.glob('variant.stale-*'))
+    assert len(stale) == 1 and (stale[0] / 'stage2' / 'final.pt').exists()
