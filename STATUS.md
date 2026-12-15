@@ -1,5 +1,45 @@
 # Current status — 2026-12-15
 
+## Full-depth retrofit and the donor decision (2026-12-15, end of session)
+
+**Next: replace the donor with Qwen3.5-0.8B-Base (teacher: a larger Qwen3.5, same tokenizer).
+Implementation plan for the A100: `docs/plan_qwen35_donor.md`.** Code is on branch
+`softmax-mixer` (pushed; builds on PR #11 `exact-decoding`).
+
+Why (FineWeb-Edu val, 16 × 2048 tokens; CE overall, and 0-16 → 1024-2048 by position):
+
+| model | CE | by position |
+|---|---|---|
+| SmolLM2-135M, all 30 layers | 2.68 | 4.11 → 2.62 |
+| SmolLM2-360M (teacher) | 2.43 | 3.75 → 2.38 |
+| 84M trained (val 5.58) | 5.62 | 6.19 → 5.57 (flat) |
+| donor layers 0-5, 20-21, 24-29 as a plain stack, **no training** | 7.31 | 7.55 → 7.42 (flat) |
+| same, core 20-21 run 3× | 8.77 | |
+| donor 0-11 + 20-21 + 24-29 / 0-19 + 24-29 / drop only 22-23 | 4.81 / 4.30 / 3.37 | |
+
+- **Layer truncation is the dominant loss**, and the yz wrapper made the start worse (converted
+  CE 13.7 vs 7.31 for the plain kept layers).
+- **Mixer comparison** (`scripts/mixer_ab.sh`, fresh conversions with the 84M map, 20M stage 1 +
+  40M stage 2): softmax prelude/coda + delta core **7.05** (3 it.) vs all delta rule **7.40**; both
+  flat by position at this stage. All-softmax (A) diverged to NaN when the attention core's no-grad
+  iterations were replayed from CUDA graphs (eager is finite from the same checkpoint); attention
+  cores now run eagerly. A was paused at step 81 (resumable).
+- **New code:** `EQConfig.attention_blocks` / `attention_window` / `rope_theta`
+  (`SoftmaxAttentionMixer`, `KVCache`, exact copy of the donor's attention; tested against HF);
+  `core_mode='feedback'`: y ← core(x + W_fb·RMSNorm(y)), W_fb = 0 at init, no inject/f norms.
+  Converting all 30 SmolLM2 layers this way (`configs/fulldepth/F_attn_feedback.yaml`) gives a
+  148M model equal to the donor at any iteration count (val CE 2.6557 = 2.6557).
+- **Full-depth run** (KL to 360M + 0.5 CE, LR 9e-5): val CE 2.700 / 2.698 / 2.697 at 6.6 / 13.1 /
+  19.7M tokens (iterations 1/3/8 within 0.001), interrupted by the shutdown at ~step 180 of 306;
+  resume with `bash scripts/fulldepth.sh`. Not yet below the donor; a no-loop control is needed
+  before crediting any gain to the loop.
+- **Known costs:** the softmax blocks expand the donor's 3 K/V heads to 9 (KV cache 135 MB vs the
+  donor's 45 MB for 2048 tokens in bf16; 198 MB with exact decoding at K=8; 13M redundant
+  parameters) — switch to native GQA (plan, Phase 2). Our `GatedDeltaMixer` lacks Gated DeltaNet's
+  short convolution and output gate (plan, Phase 2).
+- **Why not a Qwen teacher for SmolLM2:** vocabularies differ (49,152 vs ~248K); token-level KL is
+  impossible. Qwen ids also do not fit the uint16 data format (plan, Phase 3).
+
 ## Exact decoding (2026-12-15, later session)
 
 Sweep result: `distill/ce0.5` won (val CE 5.701, tied with the 9e-5 control). The 150M-token
