@@ -3,11 +3,15 @@
 fineweb_edu   HuggingFaceFW/fineweb-edu (ODC-By 1.0), streamed in its fixed shard
               order; one ordered stream, split by ``prepare_stream``.
 tinystories   roneneldan/TinyStories, kept as a probe corpus; two official splits.
+ultradata_math  openbmb/UltraData-Math (Apache-2.0) subsets, for the math mix (src.data.mix).
 """
 from __future__ import annotations
 
+import itertools
 import json
 from pathlib import Path
+import re
+from typing import Mapping
 
 FINEWEB_EDU = 'HuggingFaceFW/fineweb-edu'
 FINEWEB_EDU_CONFIG = 'sample-10BT'
@@ -48,6 +52,72 @@ def tinystories(revision='main', local_jsonl=None):
     train = load_dataset(TINYSTORIES, split='train', revision=sha, streaming=True)
     validation = load_dataset(TINYSTORIES, split='validation', revision=sha, streaming=True)
     return (train, validation), TINYSTORIES, sha
+
+
+def fineweb_edu_after(base_manifest, revision=None):
+    """FineWeb-Edu documents the base manifest never read: the same pinned, ordered stream with
+    the records ``prepare_stream`` consumed (held-out + duplicates + training) skipped.
+    -> (records, source, revision, skipped)."""
+    manifest = json.loads(Path(base_manifest).read_text(encoding='utf-8'))
+    if not str(manifest.get('source', '')).startswith(FINEWEB_EDU):
+        raise ValueError(f"{base_manifest} was not built from {FINEWEB_EDU}")
+    splits = manifest['splits']
+    skip = splits['validation']['documents'] + manifest['duplicates_dropped'] + splits['train']['documents']
+    records, source, sha = fineweb_edu(revision=revision or manifest['revision'])
+    if sha != manifest['revision']:
+        raise ValueError(f"revision {sha} differs from the base manifest's {manifest['revision']}")
+    return itertools.islice(records, skip, None), f'{source}[after {skip} records]', sha, skip
+
+
+ULTRADATA_MATH = 'openbmb/UltraData-Math'
+ULTRADATA_MATH_SUBSETS = {          # short name -> dataset config (all have a 'content' column)
+    'L1': 'UltraData-Math-L1',
+    'L2': 'UltraData-Math-L2-preview',
+    'L3-conversation': 'UltraData-Math-L3-Conversation-Synthetic',
+    'L3-multistyle': 'UltraData-Math-L3-Multi-Style-Synthetic',
+    'L3-qa': 'UltraData-Math-L3-QA-Synthetic',
+    'L3-textbook': 'UltraData-Math-L3-Textbook-Exercise-Synthetic',
+}
+_CJK = re.compile(r'[぀-ヿ㐀-䶿一-鿿가-힯]')
+
+
+def cjk_fraction(text: str) -> float:
+    return len(_CJK.findall(text)) / max(1, len(text))
+
+
+class FilteredTexts:
+    """Iterate texts, dropping empty and CJK-heavy documents (the donor tokenizer is English);
+    ``kept``/``dropped`` count what passed."""
+
+    def __init__(self, texts, max_cjk_fraction: float = 0.01):
+        self.texts, self.max_cjk_fraction = texts, max_cjk_fraction
+        self.kept = self.dropped = 0
+
+    def __iter__(self):
+        for text in self.texts:
+            if isinstance(text, str) and text.strip() and cjk_fraction(text) <= self.max_cjk_fraction:
+                self.kept += 1
+                yield text
+            else:
+                self.dropped += 1
+
+
+def ultradata_math(subset, revision='main', seed=42, shuffle_buffer=10_000, max_cjk_fraction=0.01, local_jsonl=None):
+    """openbmb/UltraData-Math (Apache-2.0) subset, shard order and a buffer shuffled with ``seed``
+    so a token cap does not take only the first crawl dump. -> (FilteredTexts, source, revision)."""
+    if local_jsonl is not None:
+        texts = (row['content'] if isinstance(row, Mapping) else row for row in _jsonl(local_jsonl))
+        return FilteredTexts(texts, max_cjk_fraction), f'local-jsonl:{Path(local_jsonl).name}', 'local'
+    if subset not in ULTRADATA_MATH_SUBSETS:
+        raise ValueError(f'unknown UltraData-Math subset {subset!r}; choose from {sorted(ULTRADATA_MATH_SUBSETS)}')
+    from datasets import load_dataset
+    sha = _resolve(ULTRADATA_MATH, revision)
+    config = ULTRADATA_MATH_SUBSETS[subset]
+    stream = load_dataset(ULTRADATA_MATH, name=config, split='train', revision=sha, streaming=True)
+    if shuffle_buffer:
+        stream = stream.shuffle(seed=seed, buffer_size=shuffle_buffer)
+    return (FilteredTexts((row['content'] for row in stream), max_cjk_fraction),
+            f'{ULTRADATA_MATH}/{config}', sha)
 
 
 SOURCES = {'fineweb_edu': fineweb_edu, 'tinystories': tinystories}
