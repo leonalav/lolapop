@@ -4,6 +4,12 @@ Prompt tokens are prefilled in chunks (parallel fixed-point solve per chunk, sta
 committed at the end of each chunk); every new token is one read-iterate-commit step.
 ``trajectories > 1`` runs several solves per token from noisy starts and keeps the one
 with the lowest fixed-point residual (experimental; not gated, see plan §8).
+
+``exact=True`` keeps one core state per iteration (state grows with ``max_iters``) and runs
+exactly ``max_iters`` iterations per token, so generation computes the same function as the
+K-iteration parallel solve used in training and eval. The default fixed-point mode matches
+that solve only once it has converged, which a trained core that is not contractive never
+does (see STATUS.md, "Exact decoding").
 """
 from __future__ import annotations
 
@@ -26,7 +32,7 @@ class GenerationStats:
 
 class InferenceEngine:
     def __init__(self, model: EquilibriumLM, max_iters: Optional[int] = None, tol: Optional[float] = None,
-                 chunk_size: int = 256, trajectories: int = 1, spike_noise: float = 0.0):
+                 chunk_size: int = 256, trajectories: int = 1, spike_noise: float = 0.0, exact: bool = False):
         if chunk_size < 1 or trajectories < 1 or spike_noise < 0:
             raise ValueError('chunk_size and trajectories must be positive; spike_noise nonnegative')
         if trajectories > 1 and spike_noise == 0:
@@ -35,9 +41,11 @@ class InferenceEngine:
         self.max_iters = model.config.max_iters if max_iters is None else max_iters
         self.tol = model.config.tol if tol is None else tol
         self.chunk_size, self.trajectories, self.spike_noise = chunk_size, trajectories, spike_noise
+        self.exact = exact
 
     def new_state(self, batch_size: int) -> EQState:
-        return self.model.init_state(batch_size, next(self.model.parameters()).device)
+        return self.model.init_state(batch_size, next(self.model.parameters()).device,
+                                     iterations=self.max_iters if self.exact else None)
 
     @torch.no_grad()
     def prefill(self, ids: torch.Tensor, state: Optional[EQState] = None, stats: Optional[GenerationStats] = None):
