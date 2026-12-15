@@ -1,5 +1,41 @@
 # Current status — 2026-12-15
 
+## Exact decoding (2026-12-15, later session)
+
+Sweep result: `distill/ce0.5` won (val CE 5.701, tied with the 9e-5 control). The 150M-token
+continuation of the 84M model finished at val CE **5.579** (1 it. 5.585, math 5.059), 0.11–0.13
+below where the 52M fits put that token count; the curve is flattening (about 0.04 per 100M at
+the end). Local only: `checkpoints/l40s_6h_grow84m_ce0.5/stage2/final.pt`.
+
+**Trained checkpoints are not equilibrium models, and the default decoder did not compute what
+eval measures.** Measured on validation text (84M final, fp32):
+
+- The parallel solve (training, eval) and the fixed-point recurrence (`generate`) agree only at
+  a converged fixed point. The parallel solve's iteration k reads the prefix's iteration-k
+  states; the recurrence reads the prefix's final states. CE at 1 iteration is identical; from 2
+  iterations on, the recurrence is 1.0–1.3 nats worse (4×256 tokens: 5.98 vs 7.31 at k=2, 6.00 vs
+  6.99 at k=8). G9 fails on every trained checkpoint (max Δlogit 21–32).
+- The trained core is not contractive: the damped map's top gain is 1.03–1.20 (power iteration),
+  against 0.63 for the converted init, which converges to residual 3e-7. Training supervises only
+  iterations 1–10 (n_solve ∈ U[0,8] + 2 grad steps), λ_fp is 0.1, and the Jacobian penalty bounds
+  the mean gain (Frobenius), not the top one.
+- The fixed point predicts worse than early iterates: val CE 5.732 / **5.686** / 5.686 / 5.716 /
+  5.771 / 5.915 at 1 / 2 / 3 / 8 / 16 / 64 iterations (stage-2 52M: 5.935 at 3 → 6.182 at 64).
+  The model is effectively an unrolled 2–3-step network; CE@1 ≈ CE@8 hid the optimum in between.
+
+**Fix (inference): `generate --exact`** keeps one core state per iteration (`EQState.iterations`,
+`init_state(..., iterations=K)`) and runs exactly K iterations per token, so decoding equals the
+K-iteration parallel solve: max Δlogit 1e-4 on CPU fp32 (`verify` now reports `exact_decoding`),
+CE identical on GPU. Cost: core state ×K (84M: 2.65 MB → 4.4 MB at K=3, 8.8 MB at K=8), no
+adaptive halting. K defaults to 8; K=3 is best on the current checkpoint. Also: `--backend`
+override (trained checkpoints store `fla`, CUDA only) and CUDA sampling no longer crashes
+(the CLI passed a CPU generator).
+
+**Open (training):** make the core a real equilibrium so the constant-state recurrence is
+correct and more iterations help: penalise the top Jacobian gain (power iteration, target < ~0.9)
+instead of the Frobenius mean, supervise deeper solves (16–32) and the converged output, and
+track CE at the fixed point and G9 during training. First test: a 20M-token sweep variant.
+
 ## Session 2026-12-15: continued pretraining, math mix, depth growth
 
 Hub repo `leonidas123/lolapop-eq` (private) holds every state below; local copies are on the Modal volume.

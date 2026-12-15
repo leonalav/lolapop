@@ -305,15 +305,26 @@ class Block(nn.Module):
 
 @dataclass
 class EQState:
-    """Committed recurrent state. core[slot][block]; every tensor [B, H, K, V] fp32."""
+    """Committed recurrent state; every tensor [B, H, K, V] fp32.
+
+    Fixed-point mode (``iterations`` None): core[slot][block], read by every iteration and
+    replaced by the last one. Exact mode (``iterations`` = K): core[k][slot][block], one state
+    per solve iteration, so token-by-token decoding reproduces the K-iteration parallel solve
+    (what training and eval compute) even when the solve has not converged. Exact-mode state
+    grows linearly with K, and every token runs exactly K iterations.
+    """
     prelude: List[torch.Tensor]
-    core: List[List[torch.Tensor]]
+    core: list
     coda: List[torch.Tensor]
     position: int = 0
+    iterations: Optional[int] = None
+
+    def core_slots(self):
+        return self.core if self.iterations is None else [slot for it in self.core for slot in it]
 
     def tensors(self):
         yield from self.prelude
-        for slot in self.core:
+        for slot in self.core_slots():
             yield from slot
         yield from self.coda
 
@@ -559,15 +570,28 @@ class EquilibriumLM(nn.Module):
                 'iterations': n_solve + grad_steps}
 
     @torch.no_grad()
-    def solve(self, ids, max_iters=None, tol=None, encoded=None, core_states=None, output_state=False):
+    def solve(self, ids, max_iters=None, tol=None, encoded=None, core_states=None, output_state=False,
+              iteration_states=None):
         """Parallel fixed-point solve with residual halting (all positions below tol).
+
+        ``iteration_states`` (exact mode): a list of K per-slot initial states; runs exactly K
+        iterations, iteration k starting from ``iteration_states[k]``, and returns the K final
+        per-slot states as core_states (max_iters and tol are ignored).
 
         Returns dict(y, z, x, iterations, residual_trace, residual (per position), core_states).
         """
-        max_iters = self.config.max_iters if max_iters is None else max_iters
-        tol = self.config.tol if tol is None else tol
         x = self.encode(ids)[0] if encoded is None else encoded
         y, z = torch.zeros_like(x), torch.zeros_like(x)
+        if iteration_states is not None:
+            trace, news = [], []
+            for k, states in enumerate(iteration_states):
+                y, z, residual, new = self._update(y, z, x, k == 0, states, True)
+                trace.append(residual.max() if k else None)
+                news.append(new)
+            return {'y': y, 'z': z, 'x': x, 'iterations': len(iteration_states),
+                    'residual_trace': trace_floats(trace), 'residual': residual, 'core_states': news}
+        max_iters = self.config.max_iters if max_iters is None else max_iters
+        tol = self.config.tol if tol is None else tol
         trace, residual, new = [], torch.full(x.shape[:-1], math.inf, device=x.device), None
         if tol <= 0 and core_states is None and not output_state and max_iters > 1 and self._graphs_usable(x):
             y, z, residual, _ = self._update(y, z, x, True)
@@ -589,13 +613,23 @@ class EquilibriumLM(nn.Module):
         return self.head(self.decode(result['y'])[0]), result
 
     # -- recurrent (inference) path ---------------------------------------------
-    def init_state(self, batch_size, device='cpu'):
+    def init_state(self, batch_size, device='cpu', iterations: Optional[int] = None):
+        """Zero state. ``iterations`` = K selects exact mode (one core state per iteration, see EQState)."""
+        if iterations is not None and iterations < 1:
+            raise ValueError('exact mode needs iterations >= 1')
         c = self.config
         zeros = lambda: torch.zeros(batch_size, c.num_heads, c.head_dim, c.head_dim,
                                     device=device, dtype=torch.float32)
+        core = lambda: [[zeros() for _ in range(c.n_core)] for _ in range(c.n_slots)]
         return EQState(prelude=[zeros() for _ in range(c.n_prelude)],
-                       core=[[zeros() for _ in range(c.n_core)] for _ in range(c.n_slots)],
-                       coda=[zeros() for _ in range(c.n_coda)])
+                       core=core() if iterations is None else [core() for _ in range(iterations)],
+                       coda=[zeros() for _ in range(c.n_coda)], iterations=iterations)
+
+    @staticmethod
+    def _exact_iters(state: EQState, max_iters):
+        if max_iters is not None and max_iters != state.iterations:
+            raise ValueError(f'exact-mode state was built for {state.iterations} iterations, got max_iters={max_iters}')
+        return state.iterations
 
     @torch.no_grad()
     def prefill(self, ids, state: Optional[EQState] = None, max_iters=None, tol=None):
@@ -605,10 +639,14 @@ class EquilibriumLM(nn.Module):
         """
         state = state or self.init_state(ids.shape[0], ids.device)
         x, prelude = self.encode(ids, state.prelude, output_state=True)
-        result = self.solve(ids, max_iters, tol, encoded=x, core_states=state.core, output_state=True)
+        if state.iterations is None:
+            result = self.solve(ids, max_iters, tol, encoded=x, core_states=state.core, output_state=True)
+        else:
+            self._exact_iters(state, max_iters)
+            result = self.solve(ids, encoded=x, iteration_states=state.core)
         hidden, coda = self.decode(result['y'], state.coda, output_state=True)
         new = EQState(prelude=prelude, core=result['core_states'], coda=coda,
-                      position=state.position + ids.shape[1])
+                      position=state.position + ids.shape[1], iterations=state.iterations)
         info = {'iterations': result['iterations'], 'residual': result['residual'][:, -1],
                 'residual_trace': result['residual_trace']}
         return self.head(hidden[:, -1]), new, info
@@ -620,9 +658,13 @@ class EquilibriumLM(nn.Module):
         Every Φ evaluation reads the committed states S_{t-1} without changing them; the
         candidate states of the last evaluation are committed after halting. ``init_noise``
         starts z at N(0, init_noise^2 * RMS(x)^2) instead of 0 (multi-trajectory decoding).
+
+        Exact mode (``state.iterations`` = K): iteration k reads and commits core[k], always K
+        iterations, no halting; the logits equal the K-iteration parallel solve's.
         """
         c = self.config
-        max_iters = c.max_iters if max_iters is None else max_iters
+        exact = state.iterations is not None
+        max_iters = self._exact_iters(state, max_iters) if exact else (c.max_iters if max_iters is None else max_iters)
         tol = c.tol if tol is None else tol
         h = self.embed(token)
         prelude = []
@@ -631,9 +673,9 @@ class EquilibriumLM(nn.Module):
             prelude.append(s)
         x = self.inject_norm(h)
 
-        def f(h, slot):
+        def f(h, k, slot):
             out = []
-            for block, s in zip(self.core, state.core[slot]):
+            for block, s in zip(self.core, state.core[k][slot] if exact else state.core[slot]):
                 h, s = block.step(h, s)
                 out.append(s)
             return self.f_norm(h), out
@@ -641,18 +683,20 @@ class EquilibriumLM(nn.Module):
         y, z = torch.zeros_like(x), torch.zeros_like(x)
         if init_noise:
             rms = x.float().pow(2).mean(-1, keepdim=True).sqrt()
-            noise = torch.randn(x.shape, generator=generator, device='cpu').to(x.device)
+            noise_device = generator.device if generator is not None else 'cpu'
+            noise = torch.randn(x.shape, generator=generator, device=noise_device).to(x.device)
             z = (init_noise * rms * noise).to(x.dtype)
         residual = torch.full(x.shape[:-1], math.inf, device=x.device)
-        iterations = 0
+        iterations, per_iteration = 0, []
         for k in range(max(1, max_iters)):
             candidates = []
             pz = z
             for slot in range(c.n_inner):
-                pz, s = f(pz + y + x, slot)
+                pz, s = f(pz + y + x, k, slot)
                 candidates.append(s)
-            py, s = f(y + pz, c.n_inner)
+            py, s = f(y + pz, k, c.n_inner)
             candidates.append(s)
+            per_iteration.append(candidates)
             iterations = k + 1
             if k == 0:
                 y, z = py, pz
@@ -661,13 +705,14 @@ class EquilibriumLM(nn.Module):
             residual = (torch.sqrt(dy.float().pow(2).sum(-1) + dz.float().pow(2).sum(-1))
                         / torch.sqrt(y.float().pow(2).sum(-1) + z.float().pow(2).sum(-1)).clamp_min(1e-12))
             y, z = y + c.damping * dy, z + c.damping * dz
-            if float(residual.max()) < tol:
+            if not exact and float(residual.max()) < tol:
                 break
         h, coda = y, []
         for block, s in zip(self.coda, state.coda):
             h, s = block.step(h, s)
             coda.append(s)
-        new = EQState(prelude=prelude, core=candidates, coda=coda, position=state.position + 1)
+        new = EQState(prelude=prelude, core=per_iteration if exact else candidates, coda=coda,
+                      position=state.position + 1, iterations=state.iterations)
         return self.head(self.final_norm(h)), new, {'iterations': iterations, 'residual': residual}
 
 
