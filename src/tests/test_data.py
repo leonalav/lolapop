@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from src.data.dataset import BinaryDataset, load_manifest, parse_count, prepare_from_records, prepare_stream
+from src.data.dataset import BinaryDataset, load_manifest, manifest_dtype, parse_count, prepare_from_records, prepare_stream
 from src.data.tokenizer import DonorTokenizer
 
 CORPUS = ['the cat sat on the mat', 'a dog ran in the park', 'birds sing in the morning light',
@@ -49,13 +49,21 @@ def test_literal_special_token_text_is_not_a_boundary(tok):
     assert tok.decode(ids) == 'before <|endoftext|> after'
 
 
-def test_vocab_over_uint16_is_rejected(tmp_path):
+def test_vocab_over_uint16_packs_uint32(tmp_path):
     directory = tmp_path / 'big'
     make_tokenizer(directory, vocab_size=300)
-    (directory / 'config.json').write_text(json.dumps({'eos_token_id': 0, 'bos_token_id': 0,
-                                                       'vocab_size': 70000}))
-    with pytest.raises(ValueError, match='65536'):
-        DonorTokenizer(directory)
+    # Nested text_config and no BOS, as in Qwen3.5's config.json
+    (directory / 'config.json').write_text(json.dumps({'text_config': {'eos_token_id': 69999, 'vocab_size': 70000}}))
+    tok = DonorTokenizer(directory)
+    assert (tok.eos_id, tok.bos_id, tok.encode('x').dtype) == (69999, 69999, np.uint32)
+    path = prepare_stream(docs(60), tmp_path / 'out', tok, seq_len=16, train_tokens=None,
+                          validation_documents=5, train_probe_documents=5)
+    manifest = load_manifest(path)
+    assert manifest['format'] == 'packed-uint32-le-v2' and manifest_dtype(manifest) == '<u4'
+    train = np.fromfile(tmp_path / 'out' / 'train.bin', dtype='<u4')
+    assert train[-1] == 69999 and len(train) == manifest['splits']['train']['tokens']
+    inputs, labels = BinaryDataset(tmp_path / 'out' / 'train.bin', 16, 69999, dtype='<u4')[0]
+    assert inputs.tolist() == train[:16].tolist() and labels.tolist() == train[1:17].tolist()
 
 
 def test_eos_appended_once_per_document_and_windows(tok, tmp_path):

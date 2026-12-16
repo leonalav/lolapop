@@ -1,0 +1,30 @@
+# Qwen3.5-0.8B donor on one NVIDIA L4 (23 GB, ~55 bf16 TFLOPS measured).
+run:
+  output_dir: checkpoints/qwen35
+data:
+  manifest: data/fineweb_edu_qwen_300m/manifest.json
+model:
+  loop: [12, 16]            # core = donor layers 12-15 (3 Gated DeltaNet + attention layer 15)
+train:
+  seq_len: 2048
+  micro_batch: 2
+  tokens_per_step: 32768
+  eval_sequences: 32
+transfer:
+  # 1.6M-token comparisons (mean held-out error): init neighbour 0.409, attention 0.438, fresh 0.818 at
+  # 32K-token steps; 8K-token steps with the per-layer init: lr 1e-3 0.284, 2e-3 0.295, 4e-3 0.349.
+  tokens: 30M
+  tokens_per_step: 8192
+  lr: 1.0e-3
+  micro_batch: 4
+  eval_every: 500
+  log_every: 50
+  init: {default: neighbour, 19: attention, 23: attention}
+distill:
+  tokens: 10M               # 4.5K tokens/s without the loop, ~4K with it; 17.7 / 19.2 GB peak
+  tokens_per_step: 16384
+  eval_every: 150
+variants:                     # all start from the donor + the same transferred mixers, on the same data
+  all_loop:   {keep: [], loop_iters: 4}        # no KV cache left, looped core
+  all_noloop: {keep: [], loop_iters: 1}        # the same model without the loop (control)
+  keep2_loop: {keep: [19, 23], loop_iters: 4}  # core + most others; the two costliest non-core layers stay

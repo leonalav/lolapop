@@ -38,7 +38,7 @@ import torch
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from src.data.dataset import BinaryDataset, load_manifest, parse_count  # noqa: E402
+from src.data.dataset import BinaryDataset, load_manifest, manifest_dtype, parse_count  # noqa: E402
 from src.inference.checkpoints import load_checkpoint, read_checkpoint, save_checkpoint  # noqa: E402
 from src.models.equilibrium import EquilibriumLM, count_parameters, step_weights, trace_floats  # noqa: E402
 from src.training import schedule  # noqa: E402
@@ -108,7 +108,7 @@ class TrainStream:
         manifest = load_manifest(manifest_path, verify_bins=False)
         self.manifest = manifest
         self.dataset = BinaryDataset(Path(manifest_path).parent / manifest['splits']['train']['bin'], seq_len,
-                                     pad_id=manifest['eos_token_id'])
+                                     pad_id=manifest['eos_token_id'], dtype=manifest_dtype(manifest))
         self.seed, self.cursor, self.epoch = seed, cursor, epoch
         self._order = None
 
@@ -137,7 +137,7 @@ class TrainStream:
 def fixed_windows(manifest_path, split: str, seq_len: int, count: int, batch_size: int):
     manifest = load_manifest(manifest_path, verify_bins=False)
     data = BinaryDataset(Path(manifest_path).parent / manifest['splits'][split]['bin'], seq_len,
-                         pad_id=manifest['eos_token_id'])
+                         pad_id=manifest['eos_token_id'], dtype=manifest_dtype(manifest))
     rows = [data[i] for i in range(min(count, len(data)))]
     return [(torch.stack([r[0] for r in rows[i:i + batch_size]]), torch.stack([r[1] for r in rows[i:i + batch_size]]))
             for i in range(0, len(rows), batch_size)]

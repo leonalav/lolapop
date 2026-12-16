@@ -1,4 +1,35 @@
-# Current status — 2026-12-15
+# Current status — 2026-12-16
+
+## Donor switch to Qwen3.5-0.8B (branch `qwen35-donor`, in progress)
+
+The SmolLM2 equilibrium model stopped at val CE 5.58 (84M, `grow84m_ce0.5/stage2/final.pt`, 150M tokens)
+against 2.70 for unmodified SmolLM2-135M on the same windows. The likely cause is calibration: `f_norm` gives channel 17
+a gain of 236 (median 31) three times per iteration, so three channels carry ~96-100% of the core output.
+Capping the gains at their median takes the untrained stage-1 model from CE 13.6 to 11.2; whether a capped
+model trains to a better loss was not tested. The work moved to a donor that needs no truncation.
+
+**Donor.** `Qwen/Qwen3.5-0.8B`, commit `2fc06364…`, weights sha256 `04b1c301…` (checked on load). 24 text layers:
+18 are already Gated DeltaNet (short convolution, output gate) and 6 are gated attention with 8 query and
+2 K/V heads (3, 7, 11, 15, 19, 23). 752,394,048 parameters including the new loop gain.
+
+| Step | State | Evidence |
+|---|---|---|
+| Exact copies of both layer types, conversion | done | against Transformers in fp32 with the same reference kernel: max logit difference 8e-5. With the FLA kernel 0.047, from the kernel's own ~5e-4 rounding; CE 2.8022 reference / 2.8023 FLA / 2.8025 bf16 (8 sequences) |
+| Qwen tokens, uint32 data | done | 300.2M FineWeb-Edu train tokens, revision `87f09149…`; 16-bit manifests still load |
+| Attention transfer, 6 mixers, 30M tokens | done | mean held-out error 0.154 (0 = exact, 1 = no output); `reports/qwen35/transfer_evals.jsonl` |
+| Sensitivity | done | `reports/qwen35/sensitivity.json` |
+| Distillation, 3 variants x 10M tokens | running | `configs/l4_qwen35.yaml`, `scripts/compare_hybrids.sh` |
+| Long-range recall | written, not run | `python -m src.training.hybrid recall` |
+
+Before any distillation (32 x 2,048 held-out tokens, donor CE 2.762): one attention layer replaced costs
+0.010-0.019 nats KL; layers 3+7+11 together 0.045; all six 0.142 (CE 2.889). CE on web text does not show
+lost long-range recall, hence the separate test.
+
+**Loop.** Core = layers 12-15, `u <- F(x + g (u - x))`, per-channel `g` starting at 0, where every iteration
+count equals the donor. `top_gain` penalises the largest singular value of the loop's Jacobian.
+`all_noloop` is the control. No result yet on whether the loop helps.
+
+# Status — 2026-12-15 (SmolLM2 donor)
 
 ## Session 2026-12-15: continued pretraining, math mix, depth growth
 

@@ -86,7 +86,7 @@ def cjk_fraction(text: str) -> float:
 
 
 class FilteredTexts:
-    """Iterate texts, dropping empty and CJK-heavy documents (the donor tokenizer is English);
+    """Iterate texts, dropping empty and CJK-heavy documents (the corpus is meant to be English);
     ``kept``/``dropped`` count what passed."""
 
     def __init__(self, texts, max_cjk_fraction: float = 0.01):

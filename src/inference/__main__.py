@@ -12,7 +12,7 @@ import time
 
 import torch
 
-from .checkpoints import load_checkpoint
+from .checkpoints import FORMAT, load_checkpoint
 from .engine import InferenceEngine
 
 
@@ -37,6 +37,38 @@ def verify(model, ids, iters=200, tol=1e-7, tolerance=1e-3):
             'logit_tolerance': tolerance, 'state_bytes': sizes,
             'parity_passed': difference <= tolerance, 'state_size_passed': len(sizes) == 1,
             'passed': difference <= tolerance and len(sizes) == 1}
+
+
+@torch.no_grad()
+def verify_hybrid(model, ids, iters=200, tol=1e-6, tolerance=1e-3):
+    """G9 for the Qwen-style hybrid: chunked prefill + one-token steps == one parallel run, and the
+    state size at half and full length (equal when no attention layer is left)."""
+    parallel, out = model.logits(ids, iters=iters, tol=tol)
+    half = ids.shape[1] // 2
+    logits, state, _ = model.prefill(ids[:, :half], max_iters=iters, tol=tol)
+    outputs, sizes = [logits], [state.nbytes]
+    for t in range(half, ids.shape[1]):
+        logits, state, _ = model.step(ids[:, t], state, iters, tol)
+        outputs.append(logits)
+    sizes.append(state.nbytes)
+    difference = float((torch.stack(outputs, 1) - parallel[:, half - 1:]).abs().max())
+    constant = sizes[0] == sizes[1]
+    has_cache = 'attention' in model.config.layer_types
+    return {'tokens': ids.numel(), 'tol': tol, 'parallel_iterations': out['iterations'],
+            'max_abs_logit_difference': difference, 'logit_tolerance': tolerance, 'state_bytes': sizes,
+            'constant_state': constant, 'attention_layers': model.config.layer_types.count('attention'),
+            'passed': difference <= tolerance and constant != has_cache}
+
+
+def load_any(path, device='cpu'):
+    """Either checkpoint format -> (model in eval mode, checkpoint dict, tokenizer repo)."""
+    from ..convert.qwen35 import DONOR_REPO as QWEN, FORMAT as HYBRID, load_hybrid
+    from ..data.tokenizer import DONOR_REPO
+    kind = torch.load(path, map_location='cpu', weights_only=True, mmap=True)
+    kind = kind.get('format', FORMAT) if isinstance(kind, dict) else FORMAT
+    if kind == HYBRID:
+        return (*load_hybrid(path, device=device), QWEN)
+    return (*load_checkpoint(path, device=device), DONOR_REPO)
 
 
 def main(argv=None):
@@ -66,21 +98,23 @@ def main(argv=None):
     check = sub.add_parser('verify', parents=[common])
     check.add_argument('--tokens', type=int, default=24)
     check.add_argument('--verify-iters', type=int, default=200)
-    check.add_argument('--verify-tol', type=float, default=1e-7)
+    check.add_argument('--verify-tol', type=float, help='default: 1e-7, or 1e-6 for the hybrid (its fp32 floor)')
     args = parser.parse_args(argv)
     torch.set_num_threads(args.threads)
-    model, checkpoint = load_checkpoint(args.checkpoint, device=args.device)
+    model, checkpoint, tokenizer_repo = load_any(args.checkpoint, args.device)
+    hybrid = hasattr(model, 'layers')
     record = {'checkpoint': str(args.checkpoint.resolve()), 'config': checkpoint['config'],
               'parameters': sum(p.numel() for p in model.parameters()), 'device': args.device}
     if args.command == 'verify':
         torch.manual_seed(0)
         ids = torch.randint(0, model.config.vocab_size, (1, args.tokens), device=args.device)
-        record['verification'] = verify(model, ids, args.verify_iters, args.verify_tol)
+        tol = args.verify_tol or (1e-6 if hybrid else 1e-7)
+        record['verification'] = (verify_hybrid if hybrid else verify)(model, ids, args.verify_iters, tol)
     else:
         tokenizer = None
         if args.prompt is not None:
             from ..data.tokenizer import load_tokenizer
-            tokenizer = load_tokenizer(local_dir=args.tokenizer_dir)
+            tokenizer = load_tokenizer(tokenizer_repo, local_dir=args.tokenizer_dir)
             ids = tokenizer.encode(args.prompt).tolist()
         else:
             ids = [int(t) for t in args.prompt_ids.split(',')]

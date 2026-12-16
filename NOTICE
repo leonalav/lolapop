@@ -22,6 +22,22 @@ Modifications made to the SmolLM2 weights:
   - All weights are further trained by distillation from SmolLM2-360M
     (Copyright Hugging Face, Apache License 2.0) on FineWeb-Edu.
 
+Checkpoints in the 'lolapop-hybrid-v1' format (src/convert/qwen35.py) are instead
+a derivative work of:
+
+  Qwen3.5-0.8B, Copyright 2026 Alibaba Cloud, Apache License 2.0
+  https://huggingface.co/Qwen/Qwen3.5-0.8B
+  revision 2fc06364715b967f1860aea9cf38778875588b17
+
+Modifications made to the Qwen3.5-0.8B weights:
+  - Only the text model is kept; the vision tower and the multi-token-prediction
+    head are removed.
+  - Some or all of the six gated-attention layers are replaced by Gated DeltaNet
+    layers trained to match them.
+  - Donor layers 12-15 can be iterated as a loop through a new per-channel gain.
+  - Layers are further trained by distillation from the unmodified donor on
+    FineWeb-Edu.
+
 Third-party software used at run time (not redistributed here):
   - flash-linear-attention / fla-core 0.6.1, MIT License
   - Hugging Face tokenizers, safetensors, huggingface_hub, transformers,

@@ -230,6 +230,66 @@ def fused_kl_ce(hidden, weight, labels, teacher_lp=None, kl_coef: float = 1.0, c
                                 float(temperature), int(topk))
 
 
+def _shared_head_terms(logits, t_logits, y, kl_coef, ce_coef, dtype):
+    mask = (y != -100)
+    log_p = F.log_softmax(logits.float(), -1)
+    log_t = F.log_softmax(t_logits.float(), -1)
+    p, t = log_p.exp(), log_t.exp()
+    kl = ((t * (log_t - log_p)).sum(-1) * mask).sum()
+    ce = -(log_p.gather(-1, y.clamp_min(0)[:, None])[:, 0] * mask).sum()
+    agree = ((logits.argmax(-1) == t_logits.argmax(-1)) & mask).sum()
+    grad = (kl_coef + ce_coef) * p - kl_coef * t
+    grad = grad.scatter_add(-1, y.clamp_min(0)[:, None], torch.full_like(grad[:, :1], -ce_coef))
+    return (grad * mask[:, None]).to(dtype), ce, kl, agree
+
+
+_shared_terms = _compiled('shared', _shared_head_terms)
+
+
+class _SharedHeadKL(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, hidden, teacher_hidden, weight, labels, kl_coef, ce_coef, chunk):
+        dtype = _compute_dtype(hidden)
+        flat, target, labels = hidden.flatten(0, -2), teacher_hidden.flatten(0, -2), labels.reshape(-1)
+        w = weight.to(dtype)
+        grads = torch.empty(flat.shape, device=flat.device, dtype=torch.float32) if ctx.needs_input_grad[0] else None
+        ce_total, kl_total, agree_total = (torch.zeros((), device=flat.device) for _ in range(3))
+        for start in range(0, labels.numel(), chunk):
+            part = slice(start, start + chunk)
+            grad, ce, kl, agree = _shared_terms(F.linear(flat[part].to(dtype), w), F.linear(target[part].to(dtype), w),
+                                                labels[part], kl_coef, ce_coef, dtype)
+            ce_total, kl_total, agree_total = ce_total + ce, kl_total + kl, agree_total + agree
+            if grads is not None:
+                grads[part] = (grad @ w).float()
+        ctx.grads, ctx.shape, ctx.dtype = grads, hidden.shape, hidden.dtype
+        ctx.mark_non_differentiable(ce_total, kl_total, agree_total)
+        return kl_coef * kl_total + ce_coef * ce_total, ce_total, kl_total, agree_total
+
+    @staticmethod
+    def backward(ctx, grad_loss, *_):
+        return (grad_loss * ctx.grads).reshape(ctx.shape).to(ctx.dtype), None, None, None, None, None, None
+
+
+def shared_head_kl(hidden, teacher_hidden, weight, labels, kl_coef=1.0, ce_coef=0.0, chunk: int = 512):
+    """KL(teacher || student) + CE when both use one frozen head. -> (loss, ce_sum, kl_sum, argmax agreements).
+
+    Both logit blocks exist for ``chunk`` positions at a time (a 248K vocabulary costs 1 GB per 1,024
+    rows in fp32), the gradient for ``hidden`` is formed in the same pass, and no head gradient is made.
+    """
+    return _SharedHeadKL.apply(hidden, teacher_hidden, weight, labels, float(kl_coef), float(ce_coef), chunk)
+
+
+def transfer_loss(predicted, target, h):
+    """Attention-transfer error as the next RMSNorm sees it. -> (normalised error, 0 = exact, 1 = output nothing).
+
+    Squared errors are divided by the token's residual energy after the mixer, |h + target|^2, so a few
+    tokens with huge activations do not set the loss for all others.
+    """
+    weight = 1.0 / (h.float() + target.float()).pow(2).mean(-1).clamp_min(1e-12)
+    error = (predicted.float() - target.float()).pow(2).mean(-1)
+    return (error * weight).mean() / (target.float().pow(2).mean(-1) * weight).mean().clamp_min(1e-12)
+
+
 def stage1_loss(model, targets: Dict[int, Dict[str, torch.Tensor]], block_for_layer: Dict[int, str]):
     """Σ_i MSE(blk_i.mix(blk_i.n1(h_i)), attn_i) / Var(attn_i); returns (loss, per-layer floats)."""
     blocks = dict(model.named_blocks())

@@ -1,8 +1,9 @@
-"""One packed uint16 next-token pipeline with fixed held-out provenance.
+"""One packed next-token pipeline with fixed held-out provenance.
 
 Tokenizer-agnostic: the tokenizer object supplies ``encode``/``encode_batch``,
 ``eos_id`` and ``vocab_size`` (see ``src.data.tokenizer``). Binary files hold only
-little-endian uint16 token ids, no headers. Every document ends with exactly one
+little-endian token ids, no headers: uint16 when the vocabulary fits, else uint32
+(the manifest ``format`` says which). Every document ends with exactly one
 EOS, including the last one.
 
 Training windows are T+1 tokens read at stride T: EOS is always a real target and
@@ -28,7 +29,20 @@ import torch
 from torch.utils.data import Dataset
 
 FORMAT = 'packed-uint16-le-v2'
+FORMAT_32 = 'packed-uint32-le-v2'            # vocabularies above 65,536 ids (Qwen: 248,320)
+TOKEN_DTYPES = {FORMAT: '<u2', FORMAT_32: '<u4'}
 ENCODE_BATCH = 512
+
+
+def packed_format(vocab_size: int) -> str:
+    """The manifest format whose token type holds every id of this vocabulary."""
+    if not 0 < vocab_size <= 1 << 32:
+        raise ValueError(f'unsupported vocabulary size {vocab_size}')
+    return FORMAT if vocab_size <= 1 << 16 else FORMAT_32
+
+
+def manifest_dtype(manifest) -> str:
+    return TOKEN_DTYPES[manifest['format']]
 
 
 class BinaryDataset(Dataset):
@@ -39,16 +53,17 @@ class BinaryDataset(Dataset):
     (their labels are -100, so the value never reaches the loss).
     """
 
-    def __init__(self, bin_path, seq_len: int, pad_id: int):
+    def __init__(self, bin_path, seq_len: int, pad_id: int, dtype: str = '<u2'):
         if seq_len <= 0:
             raise ValueError('seq_len must be positive')
         self.bin_path = str(bin_path)
         self.seq_len, self.pad_id = seq_len, pad_id
         size = Path(bin_path).stat().st_size
-        if size % 2:
-            raise ValueError('Packed uint16 file has an incomplete token')
-        self.num_tokens = size // 2
-        self.data = np.memmap(bin_path, dtype='<u2', mode='r') if size else np.empty(0, dtype='<u2')
+        width = np.dtype(dtype).itemsize
+        if size % width:
+            raise ValueError(f'Packed {np.dtype(dtype).name} file has an incomplete token')
+        self.num_tokens = size // width
+        self.data = np.memmap(bin_path, dtype=dtype, mode='r') if size else np.empty(0, dtype=dtype)
 
     def __len__(self):
         return (max(0, self.num_tokens - 1) + self.seq_len - 1) // self.seq_len
@@ -83,9 +98,10 @@ class _PackedWriter:
         self.path = Path(path)
         self.file = self.path.open('wb')
         self.tokenizer = tokenizer
-        self.eos = np.asarray([tokenizer.eos_id], dtype='<u2').tobytes()
-        if not 0 <= tokenizer.eos_id < tokenizer.vocab_size <= 65536:
-            raise ValueError('uint16 packing requires eos_id < vocab_size <= 65536')
+        if not 0 <= tokenizer.eos_id < tokenizer.vocab_size:
+            raise ValueError('packing requires 0 <= eos_id < vocab_size')
+        self.dtype = TOKEN_DTYPES[packed_format(tokenizer.vocab_size)]
+        self.eos = np.asarray([tokenizer.eos_id], dtype=self.dtype).tobytes()
         self.digest = hashlib.sha256()
         self.tokens = 0
         self.documents = 0
@@ -94,7 +110,7 @@ class _PackedWriter:
         ids = np.asarray(ids)
         if ids.ndim != 1 or (ids.size and (int(ids.min()) < 0 or int(ids.max()) >= self.tokenizer.vocab_size)):
             raise ValueError('Token ids must be 1-D and inside the vocabulary')
-        payload = ids.astype('<u2').tobytes() + self.eos
+        payload = ids.astype(self.dtype).tobytes() + self.eos
         self.file.write(payload)
         self.digest.update(payload)
         self.tokens += len(ids) + 1
@@ -183,7 +199,7 @@ def _finish(stage, output, manifest):
 
 def _manifest_head(tokenizer, seq_len, seed, source, revision, selection, **extra):
     describe = getattr(tokenizer, 'describe', None)
-    return {'format': FORMAT, 'seq_len': seq_len, 'seed': seed, 'eos_token_id': tokenizer.eos_id,
+    return {'format': packed_format(tokenizer.vocab_size), 'seq_len': seq_len, 'seed': seed, 'eos_token_id': tokenizer.eos_id,
             'source': source, 'revision': revision,
             'tokenizer': describe() if describe else {'name': type(tokenizer).__name__,
                                                       'vocab_size': tokenizer.vocab_size,
@@ -329,8 +345,9 @@ def load_manifest(path, verify_bins: bool = True):
     """Verify the provenance hash and every split checksum before use."""
     path = Path(path).resolve()
     manifest = json.loads(path.read_text(encoding='utf-8'))
-    if manifest.get('format') != FORMAT:
-        raise ValueError(f"manifest format {manifest.get('format')!r} is not {FORMAT} (legacy GPT-2 data?)")
+    if manifest.get('format') not in TOKEN_DTYPES:
+        raise ValueError(f"manifest format {manifest.get('format')!r} is not one of {sorted(TOKEN_DTYPES)} "
+                         '(legacy GPT-2 data?)')
     provenance = {k: v for k, v in manifest.items() if k != 'data_hash'}
     digest = hashlib.sha256(json.dumps(provenance, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     if digest != manifest.get('data_hash'):
@@ -370,10 +387,11 @@ def main(argv=None):
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--revision', default='main', help='dataset revision (resolved to a commit sha)')
     parser.add_argument('--tokenizer-repo', default=DONOR_REPO)
+    parser.add_argument('--tokenizer-revision', help='tokenizer repo revision (default: the pinned donor, or main)')
     parser.add_argument('--tokenizer-dir', type=Path, help='local dir with tokenizer.json + config.json')
     parser.add_argument('--local-jsonl', type=Path, help='local JSONL stream instead of the Hub')
     args = parser.parse_args(argv)
-    tokenizer = load_tokenizer(args.tokenizer_repo, local_dir=args.tokenizer_dir)
+    tokenizer = load_tokenizer(args.tokenizer_repo, args.tokenizer_revision, local_dir=args.tokenizer_dir)
     records, source, revision = SOURCES[args.source](revision=args.revision, local_jsonl=args.local_jsonl)
     cap = None if args.tokens == 'all' else parse_count(args.tokens)
     started, last = time.time(), [0.]
