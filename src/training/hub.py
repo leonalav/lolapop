@@ -8,6 +8,9 @@ Layout in the repo (``hub.repo_id``, model repo):
     <prefix>logs/stage<k>.jsonl          training metrics
     LICENSE, NOTICE                      uploaded once (derivative of SmolLM2, Apache-2.0)
 
+The hybrid trainer (``src.training.hybrid``) passes a run name instead of a stage number; its folder
+is then ``<prefix><name>/`` (latest.pt, final.pt) with the log in ``<prefix>logs/<name>.jsonl``.
+
 Uploads run on one background thread, one atomic commit per checkpoint (state + pointer +
 log), with retries; a failed upload is logged and never stops training. Authentication uses
 the ``HF_TOKEN`` environment variable (or a cached ``huggingface-cli login``); the token is
@@ -22,6 +25,11 @@ import queue
 import threading
 import time
 from typing import Callable, Dict, Optional
+
+
+def run_folder(stage) -> str:
+    """Stage number -> 'stage<k>'; a run name is its own folder."""
+    return f'stage{stage}' if isinstance(stage, int) else str(stage)
 
 
 class HubSync:
@@ -76,7 +84,7 @@ class HubSync:
     # -- worker -------------------------------------------------------------------
     def _operations(self, stage, checkpoint, step, tokens, final, log_file, extra):
         from huggingface_hub import CommitOperationAdd
-        folder = f'{self.prefix}stage{stage}'
+        folder = self.prefix + run_folder(stage)
         name = 'final.pt' if final else checkpoint.name
         pointer = json.dumps({'file': name, 'step': step, 'tokens': tokens, 'final': final,
                               'uploaded_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}, indent=2)
@@ -123,7 +131,7 @@ class HubSync:
         import shutil
         import tempfile
         from huggingface_hub import hf_hub_download
-        folder = f'{self.prefix}stage{stage}'
+        folder = self.prefix + run_folder(stage)
         try:
             pointer = json.loads(Path(hf_hub_download(self.repo_id, f'{folder}/latest.json')).read_text())
         except Exception:

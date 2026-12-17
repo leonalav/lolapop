@@ -18,6 +18,8 @@ recall       Facts stated up to 8K tokens earlier, looked up by name: what held-
              removing K/V caches.
 
 Transfer and distillation resume from their newest checkpoint; metrics go to <output>/logs/*.jsonl.
+With a ``hub`` section in the config, both also upload checkpoints and logs in the background, and a run
+with no local state continues from its Hub copy (or is skipped if it already finished there).
 """
 from __future__ import annotations
 
@@ -25,8 +27,10 @@ import argparse
 import copy
 import json
 import math
+import os
 from pathlib import Path
 import random
+import shutil
 import signal
 import time
 from typing import Dict, List
@@ -39,6 +43,7 @@ from ..data.dataset import load_manifest, parse_count
 from ..models.hybrid import GatedDeltaNet, top_gain
 from . import schedule
 from .distill import TrainStream, fixed_windows
+from .hub import make_hub
 from .losses import shared_head_kl, transfer_loss
 
 TRAIN = dict(device='cuda', precision='bf16', compiled=True, seq_len=2048, micro_batch=2, tokens_per_step=32768,
@@ -96,6 +101,7 @@ class Run:
                                         settings['micro_batch'])
         self.step = self.tokens = 0
         self.elapsed, self.saved, self.stop = 0.0, time.time(), False
+        self.hub = None
 
     @property
     def dtype(self):
@@ -129,6 +135,44 @@ class Run:
         self.data = TrainStream(self.config['data']['manifest'], self.s['seq_len'], progress['data']['seed'],
                                 progress['data']['cursor'], progress['data']['epoch'])
 
+    def connect_hub(self, api=None):
+        """Start Hub sync (if configured) and fetch this run's newest state when none exists locally.
+        -> True when the run has already finished."""
+        self.hub = make_hub(self.config, log=self.log, api=api)
+        local = [self.directory / name for name in ('final.pt', 'latest.pt')]
+        if self.hub is not None and not any(path.exists() for path in local) \
+                and self.config['hub'].get('resume_from_hub', True):
+            fetched = self.hub.fetch_latest(self.name, self.directory)
+            if fetched is not None:
+                if not self.log_path.exists():       # keep the earlier metrics: the log is re-uploaded whole
+                    from huggingface_hub import hf_hub_download
+                    remote = f'{self.hub.prefix}logs/{self.log_path.name}'
+                    shutil.copyfile(hf_hub_download(self.hub.repo_id, remote), self.log_path)
+                self.log('hub_fetch', file=fetched.name)
+        return local[0].exists()
+
+    def upload(self, filename, wait_seconds=None):
+        """Queue a checkpoint and the log. The upload reads a hard link, because ``latest.pt`` is replaced by
+        the next save and removed at the end of the run."""
+        if self.hub is None:
+            return
+        staging = self.directory / '.upload'
+        pending = self.hub.pending()
+        for old in staging.glob('*/*.pt'):
+            if old.resolve() not in pending:
+                shutil.rmtree(old.parent)
+        target = staging / f'{self.step:07d}_{filename[:-3]}' / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.unlink(missing_ok=True)
+        os.link(self.directory / filename, target)
+        self.hub.submit(self.name, target, self.step, self.tokens, final=filename == 'final.pt',
+                        log_file=self.log_path)
+        if wait_seconds is not None:
+            if self.hub.wait(wait_seconds):
+                shutil.rmtree(staging, ignore_errors=True)
+            else:
+                self.log('hub_wait_timeout', seconds=wait_seconds)
+
     def loop(self, train_step, evaluate, save, max_steps=None):
         def on_signal(*_):
             self.stop = True
@@ -157,8 +201,11 @@ class Run:
                 if self.stop or (not finished and time.time() - self.saved > 60 * self.s['checkpoint_minutes']):
                     save('latest.pt')
                     self.saved = time.time()
+                    if self.hub is not None and not self.stop and self.hub.due():
+                        self.upload('latest.pt')
                 if self.stop:
                     self.log('stopped')
+                    self.upload('latest.pt', wait_seconds=300)
                     return None
             if self.tokens < self.s['tokens']:
                 return None
@@ -166,6 +213,7 @@ class Run:
             self.log('eval', final=True, **result)
             save('final.pt')
             (self.directory / 'latest.pt').unlink(missing_ok=True)
+            self.upload('final.pt', wait_seconds=1800)
             return result
         finally:
             for sig, handler in handlers.items():
@@ -235,9 +283,10 @@ def new_mixers(run: Run, layers, init) -> Dict[int, GatedDeltaNet]:
     return mixers
 
 
-def transfer(config: Dict, donor=None, max_steps=None, overrides: Dict = None, name='transfer'):
+def transfer(config: Dict, donor=None, max_steps=None, overrides: Dict = None, name='transfer', hub_api=None):
     s = {**settings_for(config, 'transfer'), **(overrides or {})}
     run = Run(config, name, s, donor)
+    finished = run.connect_hub(hub_api)
     layers = attention_layers(run.donor)
     mixers = new_mixers(run, layers, s['init'])
     optimizer = torch.optim.AdamW([{'params': list(m.parameters())} for m in mixers.values()], lr=s['lr'],
@@ -250,6 +299,9 @@ def transfer(config: Dict, donor=None, max_steps=None, overrides: Dict = None, n
         (run.directory / (filename + '.tmp')).replace(run.directory / filename)
 
     latest = run.directory / 'latest.pt'
+    if finished:
+        run.log('already_finished')
+        return run, load_transferred(run, run.directory / 'final.pt'), None
     if latest.exists():
         state = torch.load(latest, map_location='cpu', weights_only=True)
         for i, weights in state['mixers'].items():
@@ -407,9 +459,12 @@ def build_student(run: Run, keep: List[int], transferred=None):
     return converted, layers, first
 
 
-def distill(config: Dict, variant: str, donor=None, max_steps=None, transferred=None):
+def distill(config: Dict, variant: str, donor=None, max_steps=None, transferred=None, hub_api=None):
     s = settings_for(config, 'distill', variant)
     run = Run(config, variant, s, donor)
+    if run.connect_hub(hub_api):
+        run.log('already_finished')
+        return run, None, None
     student, converted, first = build_student(run, s['keep'], transferred)
     student.train()
     looped = student.config.has_loop and s['loop_iters'] > 1

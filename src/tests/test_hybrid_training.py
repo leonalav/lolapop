@@ -104,6 +104,37 @@ def test_distill_resumes_exactly(config, monkeypatch):
         assert torch.allclose(a, b, atol=1e-6), name
 
 
+def test_hub_upload_survives_a_lost_machine(config, tmp_path, monkeypatch):
+    import shutil
+    import huggingface_hub
+    from src.tests.test_resume_robust import FakeHub
+    model, fake = donor(), FakeHub()
+    transfer(config, donor=model)
+
+    def download(repo_id, filename, local_dir=None, **_):
+        target = tmp_path / 'cache' / filename if local_dir is None else type(tmp_path)(local_dir) / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(fake.files[filename])
+        return str(target)
+    monkeypatch.setattr(huggingface_hub, 'hf_hub_download', download)
+    config['hub'] = {'repo_id': 'someone/x', 'path_prefix': 'q', 'upload_every_minutes': 0, 'retry_seconds': 0}
+    config['train']['checkpoint_minutes'] = 0        # save and upload latest.pt after every step
+    run, _, _ = distill(config, 'loop', donor=model, max_steps=3, hub_api=fake)
+    assert run.hub.wait(60) and json.loads(fake.files['q/loop/latest.json'])['step'] == 3
+    assert {'q/loop/latest.pt', 'q/logs/loop.jsonl'} <= set(fake.files)
+
+    shutil.rmtree(run.directory)                      # the machine is gone; continue from the Hub
+    run.log_path.unlink()
+    run, student, final = distill(config, 'loop', donor=model, hub_api=fake)
+    assert run.step == 6 and final is not None and not (run.directory / '.upload').exists()
+    assert [json.loads(r)['step'] for r in run.log_path.read_text().splitlines() if '"train"' in r] == [1, 2, 3, 4, 5, 6]
+    assert fake.files['q/loop/final.pt'] == (run.directory / 'final.pt').read_bytes()
+
+    shutil.rmtree(run.directory)                      # finished on the Hub: fetched, not retrained
+    run, student, final = distill(config, 'loop', donor=model, hub_api=fake)
+    assert student is None and run.step == 0 and (run.directory / 'final.pt').exists()
+
+
 def test_unknown_variant_is_an_error(config):
     with pytest.raises(ValueError, match='unknown variant'):
         settings_for(config, 'distill', 'nope')

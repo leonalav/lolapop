@@ -1,6 +1,11 @@
 # Qwen3.5-0.8B donor on one NVIDIA L4 (23 GB, ~55 bf16 TFLOPS measured).
 run:
   output_dir: checkpoints/qwen35
+hub:                          # background uploads to <repo>/qwen35/<run>/ and qwen35/logs/
+  repo_id: leonidas123/lolapop-eq
+  path_prefix: qwen35
+  upload_every_minutes: 14
+  resume_from_hub: true       # a fresh VM continues an unfinished run and skips finished ones
 data:
   manifest: data/fineweb_edu_qwen_300m/manifest.json
 model:
