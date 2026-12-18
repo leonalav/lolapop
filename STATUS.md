@@ -1,4 +1,4 @@
-# Current status — 2026-12-16
+# Current status — 2026-12-18
 
 ## Donor switch to Qwen3.5-0.8B (branch `qwen35-donor`, in progress)
 
@@ -18,8 +18,9 @@ model trains to a better loss was not tested. The work moved to a donor that nee
 | Qwen tokens, uint32 data | done | 300.2M FineWeb-Edu train tokens, revision `87f09149…`; 16-bit manifests still load |
 | Attention transfer, 6 mixers, 30M tokens | done | mean held-out error 0.154 (0 = exact, 1 = no output); `reports/qwen35/transfer_evals.jsonl` |
 | Sensitivity | done | `reports/qwen35/sensitivity.json` |
-| Distillation, 3 variants x 10M tokens | running | `configs/l4_qwen35.yaml`, `scripts/compare_hybrids.sh` |
-| Long-range recall | written, not run | `python -m src.training.hybrid recall` |
+| Distillation, 3 variants x 10M tokens | done | `reports/qwen35/distill_evals.jsonl` |
+| Loop objective test, 2 runs x 3M tokens | done | same file, `loop_ce` and `loop_ce_control` |
+| Long-range recall | done | `reports/qwen35/recall.json` |
 
 Before any distillation (32 x 2,048 held-out tokens, donor CE 2.762): one attention layer replaced costs
 0.010-0.019 nats KL; layers 3+7+11 together 0.045; all six 0.142 (CE 2.889). CE on web text does not show
@@ -27,7 +28,37 @@ lost long-range recall, hence the separate test.
 
 **Loop.** Core = layers 12-15, `u <- F(x + g (u - x))`, per-channel `g` starting at 0, where every iteration
 count equals the donor. `top_gain` penalises the largest singular value of the loop's Jacobian.
-`all_noloop` is the control. No result yet on whether the loop helps.
+`all_noloop` is the control.
+
+**Distillation results** (10M tokens, 32 x 2,048 held-out tokens, donor CE 2.762). One run per variant.
+
+| Variant | KL before | KL after | CE after | Same top token |
+|---|---|---|---|---|
+| `all_noloop` | 0.142 | 0.102 | 2.837 | 84.9% |
+| `all_loop`, 4 passes | 0.142 | 0.102 | 2.837 | 84.9% |
+| `keep2_loop` (19 and 23 stay attention), 4 passes | 0.077 | **0.059** | **2.808** | 87.9% |
+
+**Recall is the open problem.** Share of 50 probes with the whole 5-digit code right (4 facts, then filler text):
+
+| Filler tokens | Donor | `keep2_loop` | All six replaced (4 trained models) |
+|---|---|---|---|
+| 256 | 100% | 76% | 2-4% |
+| 1,024 | 100% | 40% | 0% |
+| 4,096 | 100% | 2% | 0% |
+| 8,192 | 100% | 0% | 0% |
+
+Web-text CE and KL hid this, so recall should be reported for every future run.
+
+**The loop does not help so far.** In `all_loop`, 1 and 4 passes score the same (KL 0.1022 / 0.1021) and the gain settles near
+0.013. Probable cause: every pass count was trained towards the donor's one-pass output. `loop_ce` (gain starts at
+0.1, real next-token CE on steps with 2+ passes, no layer matching in the core) ends at CE 2.821 with 4 passes
+and 2.826 with 1; its control with the same losses and one pass ends at 2.822 (64 sequences, donor 2.785). That is a tie.
+
+**Next:** drop the loop for now; measure which attention layers carry recall (19 and 23 were chosen on web text);
+train from `keep2_loop` on text that needs lookups of earlier facts; try a lower peak learning rate.
+
+L4 throughput: micro-batch 2 is fastest (about 4,200 tokens/s, 17.7 GB, at the 72 W power cap). Micro-batch 4 does not
+fit without activation recomputation, which is 13-15% slower.
 
 # Status — 2026-12-15 (SmolLM2 donor)
 
