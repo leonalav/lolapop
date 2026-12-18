@@ -12,7 +12,11 @@ sensitivity  Held-out CE and KL to the donor with each attention layer replaced 
 distill      The converted model, initialised from the donor plus the transferred mixers, against the donor:
              KL over the full vocabulary + lambda_hidden x relative layer-output error + the top-gain penalty
              lambda_gain x relu(top gain - target)^2 on the looped core. ``loop_iters: 1`` is the no-loop
-             control: same model, data and budget; the loop gain is never used. The embedding/head stays
+             control: same model, data and budget; the loop gain is never used. Looped runs can give steps
+             with 2+ iterations their own loss (``lambda_kl_loop``, ``lambda_ce_loop``: real next tokens) and
+             drop the layer-output error inside the core (``hidden_in_core: false``); ``single_pass: true`` is
+             the control for that: same draws and losses, one iteration. ``start_from`` continues from another
+             run's final weights with a new optimizer and loop gain ``gain_init``. The embedding/head stays
              frozen and is shared with the donor, as are the layers before the first converted one.
 recall       Facts stated up to 8K tokens earlier, looked up by name: what held-out CE does not show about
              removing K/V caches.
@@ -52,7 +56,8 @@ TRAIN = dict(device='cuda', precision='bf16', compiled=True, seq_len=2048, micro
 TRANSFER = dict(tokens='20M', lr=1e-3, micro_batch=4, weight_decay=0.0, init='neighbour')
 DISTILL = dict(tokens='10M', lr=2e-5, lr_new=2e-4, lr_loop=3e-3, keep=[], loop_iters=4, grad_steps=2,
                lambda_hidden=1.0, lambda_ce=0.0, lambda_gain=1.0, gain_target=0.9, gain_every=4, gain_tokens=512,
-               gain_rounds=2)
+               gain_rounds=2, gain_init=0.0, lambda_kl_loop=None, lambda_ce_loop=None, hidden_in_core=True,
+               single_pass=False, start_from=None)
 
 
 def load_config(path) -> Dict:
@@ -459,6 +464,22 @@ def build_student(run: Run, keep: List[int], transferred=None):
     return converted, layers, first
 
 
+def load_start(run: Run, student, name: str, shared, converted):
+    """Copy the final weights of run ``name`` (local or on the Hub) into ``student``, except the loop gain."""
+    path = run.output / name / 'final.pt'
+    if not path.exists() and run.hub is not None:
+        run.hub.fetch_latest(name, path.parent)
+    if not path.exists():
+        raise FileNotFoundError(f'start_from: {path} does not exist (is {name!r} finished?)')
+    state = read_hybrid(path)
+    if list(state['converted_layers']) != list(converted):
+        raise ValueError(f'start_from: {name!r} converted layers {state["converted_layers"]}, this run {converted}')
+    weights = {k: v for k, v in state['model'].items() if k != 'loop_gain'}
+    missing = set(student.load_state_dict(weights, strict=False).missing_keys) - {'loop_gain'}
+    if missing != set(shared):
+        raise ValueError(f'start_from: {name!r} does not fit this variant: {sorted(missing ^ set(shared))[:4]}')
+
+
 def distill(config: Dict, variant: str, donor=None, max_steps=None, transferred=None, hub_api=None):
     s = settings_for(config, 'distill', variant)
     run = Run(config, variant, s, donor)
@@ -467,7 +488,12 @@ def distill(config: Dict, variant: str, donor=None, max_steps=None, transferred=
         return run, None, None
     student, converted, first = build_student(run, s['keep'], transferred)
     student.train()
-    looped = student.config.has_loop and s['loop_iters'] > 1
+    draws = student.config.has_loop and s['loop_iters'] > 1      # steps draw an iteration count
+    looped = draws and not s['single_pass']
+    if looped and s['gain_init']:
+        limit = student.config.loop_gain_max
+        with torch.no_grad():
+            student.loop_gain.fill_(limit * math.atanh(s['gain_init'] / limit))
     if student.config.has_loop and not looped:
         student.loop_gain.requires_grad_(False)
     new = {id(p) for i in converted for p in student.layers[i].mixer.parameters()}
@@ -501,9 +527,13 @@ def distill(config: Dict, variant: str, donor=None, max_steps=None, transferred=
         version, internal, gauss = state['rng']
         rng.setstate((version, tuple(internal), gauss))
         run.restore(state['progress'])
+    elif s['start_from']:
+        load_start(run, student, s['start_from'], shared, converted)
     run.log('start', variant=variant, converted=converted, kept=list(s['keep']), first_trained_layer=first,
             trainable=sum(p.numel() for p in trainable), loop=looped)
-    n_layers = len(student.layers)
+    core = range(student.config.loop_start, student.config.loop_end) if student.config.has_loop else ()
+    matched = [i for i in range(first, len(student.layers)) if s['hidden_in_core'] or i not in core]
+    last_gain = {}
 
     def train_step():
         totals = {}
@@ -512,7 +542,12 @@ def distill(config: Dict, variant: str, donor=None, max_steps=None, transferred=
             totals[key] = totals.get(key, 0.) + value.detach() / s['accum']
         for group in optimizer.param_groups:
             group['lr'] = run.lr(group['peak'])
-        iters = rng.randint(1, s['loop_iters']) if looped else 1
+        drawn = rng.randint(1, s['loop_iters']) if draws else 1
+        iters = drawn if looped else 1
+        kl_weight, ce_weight = 1., s['lambda_ce']
+        if drawn > 1:
+            kl_weight = kl_weight if s['lambda_kl_loop'] is None else s['lambda_kl_loop']
+            ce_weight = ce_weight if s['lambda_ce_loop'] is None else s['lambda_ce_loop']
         out = None
         for _ in range(s['accum']):
             ids, labels = run.batch()
@@ -526,10 +561,10 @@ def distill(config: Dict, variant: str, donor=None, max_steps=None, transferred=
                 record = {}
                 out = student(ids, iters=iters, grad_steps=s['grad_steps'], record=record, prefix=(first, start))
                 loss, ce, kl, agree = shared_head_kl(out['hidden'], teacher, run.donor.embed_tokens.weight, labels,
-                                                     1. / tokens, s['lambda_ce'] / tokens, s['head_chunk'])
+                                                     kl_weight / tokens, ce_weight / tokens, s['head_chunk'])
             hidden = torch.stack([((record[i].float() - targets[i].float()).pow(2).sum(-1)
                                    / targets[i].float().pow(2).sum(-1).clamp_min(1e-12)).mean()
-                                  for i in range(first, n_layers)]).mean()
+                                  for i in matched]).mean()
             ((loss + s['lambda_hidden'] * hidden) / s['accum']).backward()
             for key, value in (('kl', kl / tokens), ('ce', ce / tokens), ('agreement', agree / tokens),
                                ('hidden', hidden)):
@@ -540,13 +575,13 @@ def distill(config: Dict, variant: str, donor=None, max_steps=None, transferred=
             penalty = s['lambda_gain'] * torch.relu(gain - s['gain_target']).pow(2).mean()
             if penalty.requires_grad:
                 penalty.backward()
-            totals['top_gain'] = gain.detach().max()
+            last_gain['top_gain'] = gain.detach().max()   # measured every gain_every steps, logged at any step
         norm = torch.nn.utils.clip_grad_norm_(trainable, s['grad_clip'])
         finite = bool(torch.isfinite(norm))
         if finite:
             optimizer.step()
         optimizer.zero_grad(set_to_none=True)
-        metrics = {**totals, 'grad_norm': norm, 'lr': run.lr(s['lr']), 'iters': iters, 'skipped': not finite}
+        metrics = {**totals, **last_gain, 'grad_norm': norm, 'lr': run.lr(s['lr']), 'iters': iters, 'drawn': drawn, 'skipped': not finite}
         if looped:
             g = student.gain().detach().abs()
             metrics.update(gain_max=g.max(), gain_rms=g.pow(2).mean().sqrt())

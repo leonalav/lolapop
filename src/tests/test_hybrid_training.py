@@ -80,6 +80,47 @@ def test_transfer_then_sensitivity_then_distill(config):
     assert all(torch.equal(v, before[k]) for k, v in model.state_dict().items())     # the donor never changes
 
 
+def test_loop_objective_and_its_single_pass_control(config, monkeypatch):
+    import src.training.hybrid as trainer
+    model = donor()
+    transfer(config, donor=model)
+    _, base, _ = distill(config, 'control', donor=model)
+    loop = dict(loop_iters=3, start_from='control', gain_init=0.1, lambda_kl_loop=0.5, lambda_ce_loop=0.25,
+                hidden_in_core=False)
+    config['variants'].update(ce=loop, ce_control={**loop, 'single_pass': True}, lost={**loop, 'start_from': 'nope'},
+                              other={**loop, 'keep': [1]})
+    calls, original = [], trainer.shared_head_kl
+
+    def spy(hidden, teacher, weight, labels, kl=1.0, ce=0.0, *args, **kwargs):
+        if torch.is_grad_enabled():
+            calls.append((round(kl * labels.numel(), 6), round(ce * labels.numel(), 6)))
+        return original(hidden, teacher, weight, labels, kl, ce, *args, **kwargs)
+    monkeypatch.setattr(trainer, 'shared_head_kl', spy)
+    logs = {}
+    for name in ('ce', 'ce_control'):
+        calls.clear()
+        run, student, final = distill(config, name, donor=model)
+        logs[name] = [json.loads(r) for r in run.log_path.read_text().splitlines()]
+        train = [r for r in logs[name] if r['event'] == 'train']
+        assert calls == [(1.0, 0.0) if r['drawn'] == 1 else (0.5, 0.25) for r in train for _ in range(2)]
+        assert ('kl_iters3' in final) == (name == 'ce')
+        if name == 'ce':
+            assert all('top_gain' in r for r in train) and {r['iters'] for r in train} > {1}
+            assert 0.05 < float(student.gain().mean()) < 0.15
+        else:
+            assert {r['iters'] for r in train} == {1} and student.loop_gain.abs().sum() == 0
+    draws = [[r['drawn'] for r in logs[name] if r['event'] == 'train'] for name in logs]
+    assert draws[0] == draws[1] and max(draws[0]) > 1
+    # both start from the finished run: one pass scores the same before any step
+    starts = [next(r for r in logs[name] if r['event'] == 'eval')['kl_iters1'] for name in logs]
+    final = [json.loads(r) for r in (run.output / 'logs' / 'control.jsonl').read_text().splitlines()][-1]
+    assert starts[0] == starts[1] == pytest.approx(final['kl_iters1'], rel=1e-5)
+    with pytest.raises(FileNotFoundError, match='nope'):
+        distill(config, 'lost', donor=model)
+    with pytest.raises(ValueError, match='converted layers'):
+        distill(config, 'other', donor=model)
+
+
 def test_distill_resumes_exactly(config, monkeypatch):
     model = donor()
     transfer(config, donor=model)

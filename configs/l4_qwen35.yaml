@@ -33,3 +33,10 @@ variants:                     # all start from the donor + the same transferred 
   all_loop:   {keep: [], loop_iters: 4}        # no KV cache left, looped core
   all_noloop: {keep: [], loop_iters: 1}        # the same model without the loop (control)
   keep2_loop: {keep: [19, 23], loop_iters: 4}  # core + most others; the two costliest non-core layers stay
+  # Does the loop help once extra passes have something to gain? Both continue from all_noloop. Steps that draw
+  # 2-4 passes train on half KL, half real next tokens, with no layer matching inside the core. The control
+  # gets the same draws and losses but always makes one pass.
+  loop_ce: &loop_ce {keep: [], loop_iters: 4, start_from: all_noloop, tokens: 3M, lr: 1.0e-5, lr_new: 1.0e-4,
+                     gain_init: 0.1, lambda_kl_loop: 0.5, lambda_ce_loop: 0.5, hidden_in_core: false,
+                     eval_every: 60, eval_sequences: 64}
+  loop_ce_control: {<<: *loop_ce, single_pass: true}
