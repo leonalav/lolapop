@@ -73,7 +73,12 @@ first run; its recall is not scored yet. The baseline to beat is `sink` (first 4
 full cache 0.073 at M = 256 on 8K text, against 0.760 for the most recent tokens alone.
 
 **Next:** drop the loop for now; score `ret_m256` against `sink`, then run the other budgets if it wins. GDN fold-in of
-evicted tokens only after that.
+evicted tokens only after that. Still open: a lower peak learning rate for distillation, and distilling on text that
+needs lookups of earlier facts.
+
+L4 throughput: distillation is fastest at micro-batch 2 (about 4,200 tokens/s, 17.7 GB, at the 72 W power cap).
+Micro-batch 4 does not fit without activation recomputation, which is 13-15% slower. Gate training on 8K windows runs
+at about 4,000 tokens/s and 17.3 GB without recomputation.
 
 # Status — 2026-12-15 (SmolLM2 donor)
 
