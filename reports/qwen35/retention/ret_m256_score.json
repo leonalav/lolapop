@@ -1,0 +1,105 @@
+{
+ "variant": "ret_m256",
+ "trained": true,
+ "kept": [
+  3,
+  7,
+  11,
+  15
+ ],
+ "chunk": 128,
+ "rows": [
+  {
+   "policy": "full",
+   "budget": 0,
+   "recall": {
+    "1024": {
+     "exact": 0.99,
+     "at_least": 0.9642775148038205,
+     "probes": 200
+    },
+    "4096": {
+     "exact": 1.0,
+     "at_least": 0.9811539940816792,
+     "probes": 200
+    },
+    "8192": {
+     "exact": 1.0,
+     "at_least": 0.9811539940816792,
+     "probes": 200
+    }
+   },
+   "ce": 2.747594654560089,
+   "kl_donor": 0.04377591982483864
+  },
+  {
+   "policy": "recent",
+   "budget": 256,
+   "recall": {
+    "1024": {
+     "exact": 0.0,
+     "at_least": 0.0,
+     "probes": 200
+    },
+    "4096": {
+     "exact": 0.0,
+     "at_least": 0.0,
+     "probes": 200
+    },
+    "8192": {
+     "exact": 0.0,
+     "at_least": 0.0,
+     "probes": 200
+    }
+   },
+   "ce": 3.57026070356369,
+   "kl_ungated": 0.7603031620383263
+  },
+  {
+   "policy": "sink",
+   "budget": 256,
+   "recall": {
+    "1024": {
+     "exact": 0.0,
+     "at_least": 0.0,
+     "probes": 200
+    },
+    "4096": {
+     "exact": 0.0,
+     "at_least": 0.0,
+     "probes": 200
+    },
+    "8192": {
+     "exact": 0.0,
+     "at_least": 0.0,
+     "probes": 200
+    }
+   },
+   "ce": 2.817019045352936,
+   "kl_ungated": 0.07333359960466623
+  },
+  {
+   "policy": "gate",
+   "budget": 256,
+   "recall": {
+    "1024": {
+     "exact": 0.915,
+     "at_least": 0.8681031145576462,
+     "probes": 200
+    },
+    "4096": {
+     "exact": 0.47,
+     "at_least": 0.40204633370871073,
+     "probes": 200
+    },
+    "8192": {
+     "exact": 0.175,
+     "at_least": 0.12860441174608936,
+     "probes": 200
+    }
+   },
+   "ce": 2.7804223597049713,
+   "kl_ungated": 0.042798226699233055
+  }
+ ]
+}
