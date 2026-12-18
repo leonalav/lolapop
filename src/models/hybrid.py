@@ -24,13 +24,15 @@ second iteration on. One iteration never reads g, so the no-loop control is the 
 State. Every layer accepts an initial state and returns the final one, so prefill and one-token steps
 are the same code. A delta layer's state is S plus the last conv_kernel-1 pre-convolution inputs
 (constant size); an attention layer's is its K/V cache (grows by 2 · kv_heads · head_dim per token).
+Layers in ``retention_layers`` have a retention gate (``retention.py``) and keep at most ``retention_budget``
+tokens per K/V head between calls (0 = all); their state also holds log β, positions and the tokens seen.
 Core iterations all read the committed states; the last iteration's states are committed. As in
 ``equilibrium.py``, parallel and token-by-token runs agree at the loop's fixed point (and always
 for one iteration).
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import math
 from typing import Dict, List, Optional, Sequence
 
@@ -40,6 +42,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from .equilibrium import _fla_chunk, _fla_step, delta_rule_reference
+from .retention import RetentionGate, evict, retained_attention, stored_attention
 
 DELTA, ATTENTION = 'delta', 'attention'
 
@@ -68,6 +71,12 @@ class HybridConfig:
     tol: float = 1e-3
     eos_id: int = 0
     backend: str = 'auto'
+    retention_layers: List[int] = field(default_factory=list)      # attention layers with a retention gate
+    retention_hidden: int = 512
+    retention_bias: float = 12.0      # 1 - β = 6e-6 at the start: a token fades by 5% over 8K tokens
+    retention_budget: int = 0
+    retention_buffer: int = 1         # evict once a head holds budget + buffer tokens
+    retention_policy: str = 'gate'
 
     def __post_init__(self):
         self.layer_types = list(self.layer_types)
@@ -81,6 +90,8 @@ class HybridConfig:
             raise ValueError('loop_gain_max must be in (0, 1]')
         if self.backend not in ('auto', 'fla', 'reference'):
             raise ValueError("backend must be 'auto', 'fla' or 'reference'")
+        if any(not 0 <= i < len(self.layer_types) or self.layer_types[i] != ATTENTION for i in self.retention_layers):
+            raise ValueError('retention_layers must be attention layers')
 
     @property
     def has_loop(self):
@@ -237,11 +248,36 @@ class GatedAttention(nn.Module):
         self.o_proj = _Weight(c.d_model, self.heads * self.dim)
         self.q_norm = _Weight(self.dim, fill=0.0)
         self.k_norm = _Weight(self.dim, fill=0.0)
+        self.retention, self.config, self.log_beta = None, c, None
+
+    def add_retention(self):
+        c = self.config
+        self.retention = RetentionGate(c.d_model, c.retention_hidden, c.attn_kv_heads, c.retention_bias)
+
+    def _retained(self, x, q, k, v, state, output_state):
+        log_beta = self.retention(x)
+        if state is None and not output_state:           # whole sequence: the soft training path
+            self.log_beta = log_beta                     # read by the capacity loss
+            return retained_attention(q, k, v, log_beta), None
+        c, T = self.config, q.shape[2]
+        start = int(state[4]) if state is not None else 0
+        positions = torch.arange(start, start + T, device=q.device).expand(*k.shape[:2], T)
+        if state is not None:
+            k, v = torch.cat([state[0].to(k.dtype), k], 2), torch.cat([state[1].to(v.dtype), v], 2)
+            log_beta, positions = torch.cat([state[2], log_beta], 2), torch.cat([state[3], positions], 2)
+        o = stored_attention(q, k, v, positions, start)
+        if not output_state:
+            return o, None
+        kept = evict(k, v, log_beta, positions, start + T, c.retention_budget, c.retention_buffer, c.retention_policy)
+        return o, (*kept, torch.tensor(start + T))
 
     def forward(self, x, state=None, output_state=False, rope=None):
         q, k, v, gate = _call('attention_pre', self.compiled)(
             x, self.q_proj.weight, self.k_proj.weight, self.v_proj.weight, self.q_norm.weight, self.k_norm.weight,
             *rope, self.heads, self.kv, self.eps)
+        if self.retention is not None:
+            o, state = self._retained(x, q, k, v, state, output_state)
+            return _call('attention_post', self.compiled)(o, gate, self.o_proj.weight), state
         mask, causal = None, q.shape[2] > 1
         if state is not None and state[0].shape[2]:
             past = state[0].shape[2]
@@ -308,6 +344,8 @@ class HybridLM(nn.Module):
         self.config = config
         self.embed_tokens = _Weight(config.vocab_size, config.d_model)
         self.layers = nn.ModuleList(HybridBlock(config, kind) for kind in config.layer_types)
+        for i in config.retention_layers:
+            self.layers[i].mixer.add_retention()
         self.norm = _Weight(config.d_model, fill=0.0)
         if config.has_loop:
             self.loop_gain = nn.Parameter(torch.zeros(config.d_model))

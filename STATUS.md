@@ -54,11 +54,26 @@ Web-text CE and KL hid this, so recall should be reported for every future run.
 0.1, real next-token CE on steps with 2+ passes, no layer matching in the core) ends at CE 2.821 with 4 passes
 and 2.826 with 1; its control with the same losses and one pass ends at 2.822 (64 sequences, donor 2.785). That is a tie.
 
-**Next:** drop the loop for now; measure which attention layers carry recall (19 and 23 were chosen on web text);
-train from `keep2_loop` on text that needs lookups of earlier facts; try a lower peak learning rate.
+**Which attention layers carry recall** (`scripts/recall_layers.py`, raw rows in `reports/qwen35/recall_layers.jsonl`;
+untrained models with the transferred mixers, 50 probes per distance):
 
-L4 throughput: micro-batch 2 is fastest (about 4,200 tokens/s, 17.7 GB, at the 72 W power cap). Micro-batch 4 does not
-fit without activation recomputation, which is 13-15% slower.
+| Kept | 1,024 | 4,096 | 8,192 | CE | KL |
+|---|---|---|---|---|---|
+| 3+7+11+15 | 100% | 100% | 100% | 2.791 | 0.038 |
+| 7+11+15+19 | 100% | 96% | 98% | 2.787 | 0.027 |
+| 3+11+15 | 98% | 94% | 94% | 2.803 | 0.050 |
+| 7+11+15 | 100% | 90% | 92% | 2.799 | 0.048 |
+
+Every set at 80% or more at 4,096 keeps one of 3/7, layer 11, and one of 15/19. 19 and 23, kept by `keep2_loop`, are
+the two whose removal alone costs no recall. The best pair (7+15) gets 22% at 4,096.
+
+**Bounded K/V caches** (`src/models/retention.py`, `src/training/retention.py`): TRIM-KV retention gates on the kept
+layers, gate-only training with lookup data, budgets 64-512 (`ret_m*` in the config). `ret_m256` on 3+7+11+15 is the
+first run; its recall is not scored yet. The baseline to beat is `sink` (first 4 tokens + the most recent): KL from the
+full cache 0.073 at M = 256 on 8K text, against 0.760 for the most recent tokens alone.
+
+**Next:** drop the loop for now; score `ret_m256` against `sink`, then run the other budgets if it wins. GDN fold-in of
+evicted tokens only after that.
 
 # Status — 2026-12-15 (SmolLM2 donor)
 

@@ -160,6 +160,31 @@ def replace_attention(model: HybridLM, mixers: Dict[int, GatedDeltaNet]) -> Hybr
     return replaced
 
 
+def add_retention(model: HybridLM, layers: Iterable[int] = None, **settings) -> HybridLM:
+    """A model with new retention gates on the given attention layers (default: all that are left). Weights are
+    shared with ``model``, which is unchanged. ``settings``: the config's retention fields without the prefix."""
+    config = copy.deepcopy(model.config)
+    config.retention_layers = attention_layers(model) if layers is None else sorted(layers)
+    for name, value in settings.items():
+        if not hasattr(config, f'retention_{name}'):
+            raise ValueError(f'unknown retention setting {name!r}')
+        setattr(config, f'retention_{name}', value)
+    config.__post_init__()
+    gated = copy.copy(model)
+    gated.config, gated._modules = config, dict(model._modules)
+    blocks = []
+    for i, block in enumerate(model.layers):
+        if i in config.retention_layers:
+            block, mixer = copy.copy(block), copy.copy(block.mixer)
+            mixer._modules, mixer.config = dict(mixer._modules), config
+            mixer.add_retention()
+            mixer.retention.to(mixer.q_proj.weight.device)
+            block._modules = {**block._modules, 'self_attn': mixer}
+        blocks.append(block)
+    gated._modules['layers'] = torch.nn.ModuleList(blocks)
+    return gated
+
+
 def layers_to_convert(model: HybridLM, keep: Iterable[int] = ()) -> Sequence[int]:
     return [i for i in attention_layers(model) if i not in set(keep)]
 
