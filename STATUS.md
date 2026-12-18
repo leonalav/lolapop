@@ -68,20 +68,26 @@ Every set at 80% or more at 4,096 keeps one of 3/7, layer 11, and one of 15/19. 
 the two whose removal alone costs no recall. The best pair (7+15) gets 22% at 4,096.
 
 **Bounded K/V caches** (`src/models/retention.py`, `src/training/retention.py`): TRIM-KV retention gates on the kept
-layers, gate-only training with lookup data, budgets 64-512 (`ret_m*` in the config). `ret_m256` on 3+7+11+15, 5M tokens
+layers, gate-only training with lookup data, budgets 64-512 (`ret_m*` in the config). `ret_m256` and `ret_m512` on 3+7+11+15, 5M tokens each
 (`reports/qwen35/retention/`; 8 x 8,192 tokens of text, 200 recall probes per distance, read in chunks of 128):
 
-| Kept at M = 256 | CE | KL from full cache | 1,024 | 4,096 | 8,192 |
+| Kept | CE | KL from full cache | 1,024 | 4,096 | 8,192 |
 |---|---|---|---|---|---|
 | everything (full cache) | 2.748 | 0 | 99% | 100% | 100% |
-| most recent | 3.570 | 0.760 | 0% | 0% | 0% |
-| first 4 + most recent (`sink`) | 2.817 | 0.073 | 0% | 0% | 0% |
-| trained gates | 2.780 | 0.043 | 92% | 47% | 18% |
+| most recent, M = 256 | 3.570 | 0.760 | 0% | 0% | 0% |
+| first 4 + most recent (`sink`), M = 256 | 2.817 | 0.073 | 0% | 0% | 0% |
+| trained gates, M = 256 | 2.780 | 0.043 | 92% | 47% | 18% |
+| most recent, M = 512 | 3.350 | 0.555 | 0% | 0% | 0% |
+| first 4 + most recent (`sink`), M = 512 | 2.785 | 0.043 | 0% | 0% | 0% |
+| trained gates, M = 512 | 2.766 | 0.027 | 97% | 59% | 26% |
 
-The gates learn to hold facts that both fixed rules lose, but not yet at long range.
+The gates learn to hold facts that both fixed rules lose, but not yet at long range, and twice
+the space helps only a little there. Untested guess: the eviction score (t - i) log beta falls with age, so old facts
+lose to unimportant recent tokens.
 
-**Next:** drop the loop for now; finish M = 512, 128 and 64; find out why recall
-fades with distance. GDN fold-in of
+**Next:** drop the loop for now; trace when and in which layers the code's
+tokens are evicted in failed probes, and rescore the trained gates with a weaker age penalty (neither needs training);
+then decide on more long-distance lookups in training. M = 128 and 64 are configured but were not run. GDN fold-in of
 evicted tokens only after that. Still open: a lower peak learning rate for distillation, and distilling on text that
 needs lookups of earlier facts.
 
