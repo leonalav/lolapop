@@ -34,7 +34,7 @@ from ..models.retention import POLICIES, capacity_loss
 from .hybrid import TRAIN, Run, load_config, load_transferred, recall_probes
 from .losses import shared_head_kl
 
-RETENTION = dict(keep=[3, 7, 11, 15], budget=256, buffer=128, hidden=512, bias=12.0, start_from=None, teacher='ungated',
+RETENTION = dict(keep=[3, 7, 11, 15], budget=256, buffer=128, power=1.0, window=0, hidden=512, bias=12.0, start_from=None, teacher='ungated',
                  tokens='5M', tokens_per_step=32768, seq_len=8192, micro_batch=1, lr=5e-4, weight_decay=1e-6,
                  lambda_ntp=1.0, lambda_cap=1.0, cap_stride=8, lookup_share=0.5, lookup_facts=8, checkpoint_blocks=False,
                  eval_sequences=8, eval_every=40, chunk=128, probes=200, distances=[1024, 4096, 8192])
@@ -75,7 +75,7 @@ def build(run: Run, transferred=None):
     base.eval().requires_grad_(False)
     base.set_compiled(run.s['compiled'] and run.device.type == 'cuda')
     torch.manual_seed(s['seed'])
-    gated = add_retention(base, **{k: s[k] for k in ('hidden', 'bias', 'budget', 'buffer')})
+    gated = add_retention(base, **{k: s[k] for k in ('hidden', 'bias', 'budget', 'buffer', 'power', 'window')})
     return base, gated
 
 
@@ -97,17 +97,20 @@ def stream_hidden(model, ids, chunk: int):
 
 
 class Cache:
-    """Temporarily set what the gated layers store: ``with Cache(model, budget, policy): ...``."""
+    """Temporarily set what the gated layers store: ``with Cache(model, budget, policy): ...``.
+    ``power`` and ``window`` stay the model's own unless given."""
 
-    def __init__(self, model, budget: int, policy: str = 'gate'):
-        self.config, self.new = model.config, (budget, policy)
+    def __init__(self, model, budget: int, policy: str = 'gate', power: float = None, window: int = None):
+        self.config = model.config
+        self.new = dict(retention_budget=budget, retention_policy=policy)
+        self.new.update({f'retention_{k}': v for k, v in (('power', power), ('window', window)) if v is not None})
 
     def __enter__(self):
-        self.old = self.config.retention_budget, self.config.retention_policy
-        self.config.retention_budget, self.config.retention_policy = self.new
+        self.old = {name: getattr(self.config, name) for name in self.new}
+        vars(self.config).update(self.new)
 
     def __exit__(self, *_):
-        self.config.retention_budget, self.config.retention_policy = self.old
+        vars(self.config).update(self.old)
 
 
 @torch.no_grad()
@@ -255,7 +258,8 @@ def score(config: Dict, variant: str, donor=None, transferred=None, tokenizer=No
     tokenizer = tokenizer or load_tokenizer(DONOR_REPO)
     filler = torch.cat([ids.flatten() for ids, _ in run.validation]).tolist()
     probes = {d: recall_probes(tokenizer, filler, d, s['probes']) for d in s['distances']}
-    result = {'variant': variant, 'trained': trained, 'kept': list(s['keep']), 'chunk': s['chunk'], 'rows': []}
+    result = {'variant': variant, 'trained': trained, 'kept': list(s['keep']), 'chunk': s['chunk'],
+              'power': s['power'], 'window': s['window'], 'rows': []}
 
     def measure(policy, budget, scores):
         with Cache(gated, budget, policy):

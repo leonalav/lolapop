@@ -45,8 +45,10 @@ retention:                    # bounded K/V caches on the kept layers (src/train
   seq_len: 8192
   micro_batch: 1
   tokens: 5M
+  power: 0.25                 # eviction score log beta * age^power; gate training itself still fades with power 1
+  window: 64                  # newest tokens that are never evicted; must stay below the budget
   variants:                   # budget = tokens stored per K/V head
-    ret_m64:  {budget: 64}
-    ret_m128: {budget: 128}
+    ret_m64:  {budget: 64, window: 16}    # untested; the same share of the budget as at M = 256
+    ret_m128: {budget: 128, window: 32}   # untested
     ret_m256: {budget: 256}
     ret_m512: {budget: 512}

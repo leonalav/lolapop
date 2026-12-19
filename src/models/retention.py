@@ -5,7 +5,8 @@ model's grouped attention. Each K/V head h of a gated layer gives token i a rete
 
     training    softmax( q_t k_i / sqrt(D) + (t - i) log β_i ) over i <= t     (a token fades as it ages)
     inference   plain attention over the K/V pairs still stored; when a head holds at least budget + buffer
-                tokens it keeps the ``budget`` ones with the largest (t - i) log β_i
+                tokens it keeps the ``budget`` ones with the largest (t - i)^p log β_i
+                (``power`` p = 1 matches training; the newest ``window`` tokens are always kept)
 
 With β = 1 the training path is the donor's attention. ``capacity_loss`` pushes the soft number of tokens held,
 S_t = sum_{i<=t} β_i^(t-i), under the budget. Baselines that show what the gate adds: policy 'recent' keeps the
@@ -81,14 +82,22 @@ def stored_attention(q, k, v, positions, start: int):
                                           attn_mask=mask)
 
 
-def evict(k, v, log_beta, positions, seen: int, budget: int, buffer: int = 1, policy: str = 'gate'):
-    """Each K/V head keeps its ``budget`` best tokens, in order; nothing happens below budget + buffer."""
+def evict(k, v, log_beta, positions, seen: int, budget: int, buffer: int = 1, policy: str = 'gate',
+          power: float = 1.0, window: int = 0):
+    """Each K/V head keeps its ``budget`` best tokens, in order; nothing happens below budget + buffer.
+
+    ``power`` and ``window`` only apply to the 'gate' policy: score log β * age^power, newest ``window`` tokens kept."""
     if policy not in POLICIES:
         raise ValueError(f'policy must be one of {POLICIES}')
+    if power < 0 or window < 0 or 0 < budget <= window:
+        raise ValueError('power and window must be >= 0, and window below budget')
     if budget <= 0 or k.shape[2] < budget + buffer:
         return k, v, log_beta, positions
     if policy == 'gate':
-        score = log_beta * (seen + 1 - positions)
+        age = seen + 1 - positions
+        score = log_beta * (age if power == 1 else age.float() ** power)
+        if window:
+            score = score.masked_fill(positions >= seen - window, math.inf)
     else:
         score = positions + (seen if policy == 'sink' else 0) * (positions < SINK)
     keep = score.topk(budget, -1).indices.sort(-1).values

@@ -81,15 +81,36 @@ layers, gate-only training with lookup data, budgets 64-512 (`ret_m*` in the con
 | first 4 + most recent (`sink`), M = 512 | 2.785 | 0.043 | 0% | 0% | 0% |
 | trained gates, M = 512 | 2.766 | 0.027 | 97% | 59% | 26% |
 
-The gates learn to hold facts that both fixed rules lose, but not yet at long range, and twice
-the space helps only a little there. Untested guess: the eviction score (t - i) log beta falls with age, so old facts
-lose to unimportant recent tokens.
+The gates learn to hold facts that both fixed rules lose, but with the training score (t - i) log beta they fade with
+distance, and twice the space helps only a little.
 
-**Next:** drop the loop for now; trace when and in which layers the code's
-tokens are evicted in failed probes, and rescore the trained gates with a weaker age penalty (neither needs training);
-then decide on more long-distance lookups in training. M = 128 and 64 are configured but were not run. GDN fold-in of
-evicted tokens only after that. Still open: a lower peak learning rate for distillation, and distilling on text that
-needs lookups of earlier facts.
+**Why they fade (2026-12-19, no training;** `scripts/eviction_study.py`, raw rows `eviction_*.jsonl` in the same folder**).**
+Traced on 100 probes per distance with another seed and other filler text. With the asked statement protected from
+eviction, recall is 100%. Leaving only layer 15 unprotected brings back nearly all misses (21% / 24% at 8,192 for
+M = 256 / 512); leaving only 3, 7 or 11 unprotected costs at most 2 points. In failed probes 97-100% of the code digits in
+layer 15 still rank within the top M by log beta: they are lost on age, not on a poor gate.
+
+**Weaker age penalty.** Eviction score log beta * age^p with the newest W tokens always kept (`retention_power`,
+`retention_window`; 1 and 0 are the old rule). **p = 0.25, W = 64 is now the rule in `configs/l4_qwen35.yaml`**
+(W = 16 and 32 for the unrun M = 64 and 128). The published `ret_m*` files predate these fields, so loading one directly
+with `load_hybrid` still gives the old rule; `score` uses the config's. Same trained gates, standard 200 probes and text:
+
+| M | Rule | CE | KL from full cache | 1,024 | 4,096 | 8,192 |
+|---|---|---|---|---|---|---|
+| 256 | p = 1 (old) | 2.780 | 0.043 | 92% | 47% | 18% |
+| 256 | p = 0.25, W = 64 | 2.793 | 0.055 | 98% | 92% | 87% |
+| 256 | p = 0, W = 64 | 2.802 | 0.062 | 97% | 96% | 93% |
+| 512 | p = 1 (old) | 2.766 | 0.027 | 97% | 59% | 26% |
+| 512 | p = 0.25, W = 64 | 2.773 | 0.035 | 99% | 98% | 88% |
+| 512 | p = 0, W = 64 | 2.782 | 0.042 | 99% | 99% | 93% |
+
+All four new rows still beat `sink` at the same M on CE, KL and recall. Relaxing the penalty only in layer 15, or in
+11 + 15, costs less CE but recalls much less at 8,192 (tuning probes: 42-49% at M = 256, 73-78% at M = 512).
+Limits: one training run per budget, one synthetic task, distances up to 8,192.
+
+**Next:** if the CE cost matters, retrain the gates with a training path that fades by the same
+rule (training still uses p = 1). M = 128 and 64 are configured but were not run. GDN fold-in of evicted tokens only after
+that. Still open: a lower peak learning rate for distillation, and distilling on text that needs lookups of earlier facts.
 
 L4 throughput: distillation is fastest at micro-batch 2 (about 4,200 tokens/s, 17.7 GB, at the 72 W power cap).
 Micro-batch 4 does not fit without activation recomputation, which is 13-15% slower. Gate training on 8K windows runs

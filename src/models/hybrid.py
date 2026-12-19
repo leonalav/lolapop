@@ -77,6 +77,8 @@ class HybridConfig:
     retention_budget: int = 0
     retention_buffer: int = 1         # evict once a head holds budget + buffer tokens
     retention_policy: str = 'gate'
+    retention_power: float = 1.0      # eviction score log β * age^power; 1 matches the training path
+    retention_window: int = 0         # newest tokens that are never evicted
 
     def __post_init__(self):
         self.layer_types = list(self.layer_types)
@@ -268,7 +270,8 @@ class GatedAttention(nn.Module):
         o = stored_attention(q, k, v, positions, start)
         if not output_state:
             return o, None
-        kept = evict(k, v, log_beta, positions, start + T, c.retention_budget, c.retention_buffer, c.retention_policy)
+        kept = evict(k, v, log_beta, positions, start + T, c.retention_budget, c.retention_buffer, c.retention_policy,
+                     c.retention_power, c.retention_window)
         return o, (*kept, torch.tensor(start + T))
 
     def forward(self, x, state=None, output_state=False, rope=None):

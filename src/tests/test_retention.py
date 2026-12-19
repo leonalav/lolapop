@@ -76,6 +76,32 @@ def test_eviction_keeps_the_best_tokens_in_order():
     assert evict(k, k, fade, positions, 6, 0)[0].shape[2] == 6                # no budget
 
 
+def test_age_power_and_recent_window():
+    k, positions = torch.zeros(1, 1, 6, 4), torch.arange(6).expand(1, 1, 6)
+    fade = torch.tensor([[[-.2, -1., -.9, -.8, -.7, -.6]]])            # the oldest token has the best log β
+    kept = lambda **kw: evict(k, k, fade, positions, 6, 2, **kw)[3].tolist()[0][0]  # noqa: E731
+    assert kept() == kept(power=1.) == [0, 5]                          # ages 7..2: scores -1.4 -6 -4.5 -3.2 -2.1 -1.2
+    assert kept(power=0.) == [0, 5]
+    old = torch.tensor([[[-.5, -1., -.9, -.8, -.7, -.6]]])
+    assert evict(k, k, old, positions, 6, 2)[3].tolist() == [[[4, 5]]]              # age beats the better log β
+    assert evict(k, k, old, positions, 6, 2, power=0.)[3].tolist() == [[[0, 5]]]
+    assert evict(k, k, old, positions, 6, 3, power=0., window=2)[3].tolist() == [[[0, 4, 5]]]
+    worst_new = torch.tensor([[[-.1, -.1, -.1, -.1, -9., -9.]]])
+    assert evict(k, k, worst_new, positions, 6, 3, window=1)[3].tolist()[0][0][-1] == 5
+    for bad in (dict(power=-1.), dict(window=2)):
+        with pytest.raises(ValueError, match='window'):
+            evict(k, k, fade, positions, 6, 2, **bad)
+
+
+def test_cache_keeps_the_configured_rule():
+    _, model = gated(power=0.25, window=3)
+    with Cache(model, 8):
+        assert (model.config.retention_power, model.config.retention_window) == (0.25, 3)
+    with Cache(model, 8, power=1., window=0):
+        assert (model.config.retention_power, model.config.retention_window) == (1., 0)
+    assert (model.config.retention_power, model.config.retention_window) == (0.25, 3)
+
+
 def test_budget_bounds_the_cache():
     _, model = gated(bias=2.)
     for policy in ('gate', 'recent'):

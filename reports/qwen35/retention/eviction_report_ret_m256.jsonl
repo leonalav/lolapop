@@ -1,0 +1,3 @@
+{"event": "rule", "step": 0, "tokens": 0, "budget": 256, "power": 1.0, "window": 0, "layers": [3, 7, 11, 15], "ce": 2.7804223597049713, "kl_ungated": 0.042798226699233055, "exact_1024": 0.915, "exact_4096": 0.47, "exact_8192": 0.175}
+{"event": "rule", "step": 0, "tokens": 0, "budget": 256, "power": 0.25, "window": 64, "layers": [3, 7, 11, 15], "ce": 2.7932053804397583, "kl_ungated": 0.054708910174667835, "exact_1024": 0.98, "exact_4096": 0.915, "exact_8192": 0.865}
+{"event": "rule", "step": 0, "tokens": 0, "budget": 256, "power": 0.0, "window": 64, "layers": [3, 7, 11, 15], "ce": 2.8014900386333466, "kl_ungated": 0.061527295503765345, "exact_1024": 0.97, "exact_4096": 0.96, "exact_8192": 0.925}
