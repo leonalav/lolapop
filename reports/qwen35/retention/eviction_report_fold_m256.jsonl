@@ -1,0 +1,1 @@
+{"event": "rule", "step": 0, "tokens": 0, "budget": 256, "power": 0.25, "window": 64, "layers": [3, 7, 11, 15], "ce": 2.7658109962940216, "kl_ungated": 0.05418068403378129, "exact_1024": 0.995, "exact_4096": 0.97, "exact_8192": 0.915}

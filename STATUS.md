@@ -1,4 +1,4 @@
-# Current status — 2026-12-18
+# Current status — 2026-12-20
 
 ## Donor switch to Qwen3.5-0.8B (branch `qwen35-donor`, in progress)
 
@@ -125,7 +125,31 @@ around them. Likely reason, not proven: at p = 1 a token must have log beta very
 wide gap between facts and filler; at p = 0.25 a small gap already satisfies the loss. One run, one seed.
 **Keep the gates trained at p = 1 and evict with p = 0.25, W = 64.**
 
-**Next:** GDN fold-in of evicted tokens, compared with the table above. M = 128 and 64 are configured but were not run. Still
+**GDN fold-in, first run (`fold_m256`; `src/models/fold.py`): better scores, but not memory.** Each K/V head writes evicted
+tokens into one 256 x 256 gated-delta state and later queries mix it into attention. Gates frozen from `ret_m256`, 5M tokens,
+loss KL + CE. The fp32 state costs as much memory as 256 more stored tokens, so M = 512 is the fair comparison. Standard test:
+
+| | CE | KL | 1,024 | 4,096 | 8,192 |
+|---|---|---|---|---|---|
+| M = 256, deleted | 2.793 | 0.055 | 98% | 92% | 87% |
+| M = 256, fold-in | 2.766 | 0.054 | 99.5% | 97% | 91.5% |
+| M = 512, deleted | 2.773 | 0.035 | 99% | 98% | 88% |
+
+`scripts/fold_ablation.py` swaps the state the trained model reads (199 probes at 8,192):
+
+| State | CE | 4,096 | 8,192 |
+|---|---|---|---|
+| own | 2.766 | 97% | 91.5% |
+| of another sequence | 2.766 | 97.5% | 91% |
+| empty | 2.791 | 90.5% | 87.4% |
+| no fold-in | 2.793 | 91.5% | 86.4% |
+
+Another sequence's state does as well, so the gain is a general correction learned from the CE term, not recall of evicted
+tokens. The decays and mixing biases also barely left their initial values at this learning rate. `fold_m256_kl` trains on KL
+only and lets them move. **Any fold-in result needs this swap test.**
+
+**Next:** finish `fold_m256_kl` (paused at step 53 of 153; at step 40 KL was 0.050, against 0.054 for `fold_m256` at the same
+step) and judge it by the swap test. M = 128 and 64 are configured but were not run. Still
 open: a lower peak learning rate for distillation, and distilling on text that needs lookups of earlier facts.
 
 L4 throughput: distillation is fastest at micro-batch 2 (about 4,200 tokens/s, 17.7 GB, at the 72 W power cap).

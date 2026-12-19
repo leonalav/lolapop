@@ -1,0 +1,4 @@
+{"event": "ablation", "step": 0, "tokens": 0, "state": "own", "ce": 2.7660717964172363, "kl_ungated": 0.0543052963912487, "exact_4096": 0.97, "probes_4096": 200, "exact_8192": 0.914572864321608, "probes_8192": 199}
+{"event": "ablation", "step": 0, "tokens": 0, "state": "empty", "ce": 2.790682792663574, "kl_ungated": 0.0528930788859725, "exact_4096": 0.905, "probes_4096": 200, "exact_8192": 0.8743718592964824, "probes_8192": 199}
+{"event": "ablation", "step": 0, "tokens": 0, "state": "another text", "ce": 2.766140937805176, "kl_ungated": 0.05457698367536068, "exact_4096": 0.975, "probes_4096": 200, "exact_8192": 0.9095477386934674, "probes_8192": 199}
+{"event": "ablation", "step": 0, "tokens": 0, "state": "no fold-in", "ce": 2.7927721738815308, "kl_ungated": 0.05460559204220772, "exact_4096": 0.915, "probes_4096": 200, "exact_8192": 0.864321608040201, "probes_8192": 199}

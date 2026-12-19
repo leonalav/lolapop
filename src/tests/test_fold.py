@@ -97,7 +97,9 @@ def test_train_and_score(config, tmp_path):  # noqa: F811
                                tokens_per_step=512, eval_sequences=2, lookup_facts=1, cap_stride=2, lr=1e-2, probes=4,
                                distances=[16, 32], eval_every=100, power=0.25, window=2,
                                variants={'small': {'budget': 8},
-                                         'fold': {'budget': 8, 'fold': True, 'gates_from': 'small'}})
+                                         'fold': {'budget': 8, 'fold': True, 'gates_from': 'small'},
+                                         'kl': {'budget': 8, 'fold': True, 'gates_from': 'small', 'lambda_ntp': 0.,
+                                                'scalar_lr_scale': 10}})
     _, plain, _ = train(config, 'small', donor=model, tokenizer=tokenizer)
     run, student, final = train(config, 'fold', donor=model, tokenizer=tokenizer)
     fresh = FoldIn(student.config.attn_heads, student.config.attn_kv_heads, student.config.attn_head_dim)
@@ -106,6 +108,9 @@ def test_train_and_score(config, tmp_path):  # noqa: F811
     assert all(not torch.equal(a, b) for a, b in zip(mixer.fold.parameters(), fresh.parameters()))
     assert final['kl_soft'] == pytest.approx(final['kl_gate'], abs=1e-4)
     assert any('.fold.' in k for k in read_hybrid(run.directory / 'final.pt')['model'])
+    _, faster, _ = train(config, 'kl', donor=model, tokenizer=tokenizer)
+    moved = [float((m.layers[3].mixer.fold.decay - fresh.decay).abs().max()) for m in (student, faster)]
+    assert moved[1] > 3 * moved[0]
     rows = score(config, 'fold', donor=model, tokenizer=tokenizer)['rows']
     gate = next(r for r in rows if r['policy'] == 'gate')
     assert gate['kl_ungated'] == pytest.approx(final['kl_gate'], abs=1e-4)

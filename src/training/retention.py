@@ -38,7 +38,7 @@ from .hybrid import TRAIN, Run, load_config, load_transferred, recall_probes
 from .losses import shared_head_kl
 
 RETENTION = dict(keep=[3, 7, 11, 15], budget=256, buffer=128, power=1.0, window=0,
-                 fade_power=1.0, fade_window=0, fold=False, gates_from=None, hidden=512, bias=12.0, start_from=None, teacher='ungated',
+                 fade_power=1.0, fade_window=0, fold=False, gates_from=None, scalar_lr_scale=1.0, hidden=512, bias=12.0, start_from=None, teacher='ungated',
                  tokens='5M', tokens_per_step=32768, seq_len=8192, micro_batch=1, lr=5e-4, weight_decay=1e-6,
                  lambda_ntp=1.0, lambda_cap=1.0, cap_stride=8, lookup_share=0.5, lookup_facts=8, checkpoint_blocks=False,
                  eval_sequences=8, eval_every=40, chunk=128, probes=200, distances=[1024, 4096, 8192])
@@ -183,7 +183,12 @@ def train(config: Dict, variant: str, donor=None, max_steps=None, transferred=No
             gate.requires_grad_(False)
     trained = [gated.layers[i].mixer.fold for i in layers] if s['fold'] else list(layers.values())
     parameters = [p for module in trained for p in module.parameters()]
-    optimizer = torch.optim.AdamW(parameters, lr=s['lr'], betas=(0.9, 0.95), eps=1e-10, weight_decay=s['weight_decay'],
+    # A fold-in's per-head biases and decays sit far from 0: at the matrices' rate they could move < 0.1 in a whole run.
+    groups = [{'params': parameters}]
+    if s['fold'] and s['scalar_lr_scale'] != 1:
+        groups = [{'params': [p for p in parameters if p.dim() > 1]},
+                  {'params': [p for p in parameters if p.dim() == 1], 'scale': s['scalar_lr_scale']}]
+    optimizer = torch.optim.AdamW(groups, lr=s['lr'], betas=(0.9, 0.95), eps=1e-10, weight_decay=s['weight_decay'],
                                   fused=run.device.type == 'cuda')     # gate gradients start at 1 - β ~ 1e-6
     # Layers below ``first`` run once, in the teacher: the student's are the same ones. That holds below the first gate
     # for the ungated model; the donor can differ from layer 0 on. A shared prefix must end before the loop.
@@ -211,7 +216,7 @@ def train(config: Dict, variant: str, donor=None, max_steps=None, transferred=No
     def train_step():
         totals = defaultdict(float)
         for group in optimizer.param_groups:
-            group['lr'] = run.lr(s['lr'])
+            group['lr'] = run.lr(s['lr']) * group.get('scale', 1.)
         for _ in range(s['accum']):
             ids, labels = run.batch()
             lookup = rng.random() < s['lookup_share']
