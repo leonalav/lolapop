@@ -108,9 +108,25 @@ All four new rows still beat `sink` at the same M on CE, KL and recall. Relaxing
 11 + 15, costs less CE but recalls much less at 8,192 (tuning probes: 42-49% at M = 256, 73-78% at M = 512).
 Limits: one training run per budget, one synthetic task, distances up to 8,192.
 
-**Next:** if the CE cost matters, retrain the gates with a training path that fades by the same
-rule (training still uses p = 1). M = 128 and 64 are configured but were not run. GDN fold-in of evicted tokens only after
-that. Still open: a lower peak learning rate for distillation, and distilling on text that needs lookups of earlier facts.
+**Training with the same rule did not help (`ret_m256_p25`).** Fresh gates, same data, seed and 5M tokens, but the soft path
+fades by log beta * age^0.25 with the newest 64 tokens unfaded (`fade_power`, `fade_window`) and the bias starts at 5.25,
+which gives the same initial fade at 8K. Standard test, M = 256:
+
+| Gates | Evicted with | CE | KL | 1,024 | 4,096 | 8,192 |
+|---|---|---|---|---|---|---|
+| `ret_m256` (trained at p = 1) | p = 0.25, W = 64 | 2.793 | 0.055 | 98% | 92% | 87% |
+| `ret_m256_p25` | p = 0.25, W = 64 | 2.789 | 0.050 | 99% | 64% | 27% |
+| `ret_m256` | p = 0, W = 64 | 2.802 | 0.062 | 97% | 96% | 93% |
+| `ret_m256_p25` | p = 0, W = 64 | 2.802 | 0.061 | 98% | 97% | 84% |
+
+CE gains 0.004 and recall at 8,192 falls by 60 points. Tracing both under p = 0.25, W = 64 (100 tuning probes: 89% and 26%),
+nearly all lost digits are again lost on age: they rank within the budget by log beta but are too close to the tokens
+around them. Likely reason, not proven: at p = 1 a token must have log beta very near 0 to last 8K tokens, which forces a
+wide gap between facts and filler; at p = 0.25 a small gap already satisfies the loss. One run, one seed.
+**Keep the gates trained at p = 1 and evict with p = 0.25, W = 64.**
+
+**Next:** GDN fold-in of evicted tokens, compared with the table above. M = 128 and 64 are configured but were not run. Still
+open: a lower peak learning rate for distillation, and distilling on text that needs lookups of earlier facts.
 
 L4 throughput: distillation is fastest at micro-batch 2 (about 4,200 tokens/s, 17.7 GB, at the 72 W power cap).
 Micro-batch 4 does not fit without activation recomputation, which is 13-15% slower. Gate training on 8K windows runs

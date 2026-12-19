@@ -1,0 +1,2 @@
+{"event": "rule", "step": 0, "tokens": 0, "budget": 256, "power": 0.25, "window": 64, "layers": [3, 7, 11, 15], "ce": 2.7893903255462646, "kl_ungated": 0.05017362232320011, "exact_1024": 0.985, "exact_4096": 0.64, "exact_8192": 0.265}
+{"event": "rule", "step": 0, "tokens": 0, "budget": 256, "power": 0.0, "window": 64, "layers": [3, 7, 11, 15], "ce": 2.8021382093429565, "kl_ungated": 0.06147351814433932, "exact_1024": 0.975, "exact_4096": 0.965, "exact_8192": 0.84}

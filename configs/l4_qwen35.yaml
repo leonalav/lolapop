@@ -45,10 +45,14 @@ retention:                    # bounded K/V caches on the kept layers (src/train
   seq_len: 8192
   micro_batch: 1
   tokens: 5M
-  power: 0.25                 # eviction score log beta * age^power; gate training itself still fades with power 1
+  power: 0.25                 # eviction score log beta * age^power; training fades by fade_power, fade_window (1, 0)
   window: 64                  # newest tokens that are never evicted; must stay below the budget
   variants:                   # budget = tokens stored per K/V head
     ret_m64:  {budget: 64, window: 16}    # untested; the same share of the budget as at M = 256
     ret_m128: {budget: 128, window: 32}   # untested
     ret_m256: {budget: 256}
     ret_m512: {budget: 512}
+    # Tested, worse than ret_m256: recall at 8,192 is 27% against 87% (STATUS.md).
+    # Trained with the rule it is evicted by. The bias starts with the same fade at 8K tokens as 12 does at power 1:
+    # 12 - ln(8192^0.75) = 5.24.
+    ret_m256_p25: {budget: 256, fade_power: 0.25, fade_window: 64, bias: 5.25}

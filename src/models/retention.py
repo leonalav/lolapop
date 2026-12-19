@@ -6,10 +6,13 @@ model's grouped attention. Each K/V head h of a gated layer gives token i a rete
     training    softmax( q_t k_i / sqrt(D) + (t - i) log β_i ) over i <= t     (a token fades as it ages)
     inference   plain attention over the K/V pairs still stored; when a head holds at least budget + buffer
                 tokens it keeps the ``budget`` ones with the largest (t - i)^p log β_i
-                (``power`` p = 1 matches training; the newest ``window`` tokens are always kept)
+                (the newest ``window`` tokens are always kept)
+
+Training can fade by the same rule as eviction: (t - i)^p log β, and nothing for the newest ``window`` tokens
+(``retention_fade_power``, ``retention_fade_window``; 1 and 0 give the formula above).
 
 With β = 1 the training path is the donor's attention. ``capacity_loss`` pushes the soft number of tokens held,
-S_t = sum_{i<=t} β_i^(t-i), under the budget. Baselines that show what the gate adds: policy 'recent' keeps the
+S_t = sum_{i<=t} β_i^((t-i)^p), under the budget. Baselines that show what the gate adds: policy 'recent' keeps the
 newest tokens, 'sink' the first SINK tokens and the newest ones (attention often leans on the first tokens).
 """
 from __future__ import annotations
@@ -52,14 +55,20 @@ def _causal(b, h, q, kv):
 _FLEX = {}
 
 
-def retained_attention(q, k, v, log_beta):
+def faded_age(age, power: float = 1.0, window: int = 0):
+    """What log β is multiplied by at an age >= 0: age^power, and 0 for the newest ``window`` tokens."""
+    grown = age if power == 1 else age.float() ** power
+    return torch.where(age < window, torch.zeros_like(grown), grown) if window else grown
+
+
+def retained_attention(q, k, v, log_beta, power: float = 1.0, window: int = 0):
     """Training path. q [B,H,T,D], k/v [B,KV,T,D], log_beta [B,KV,T] -> [B,H,T,D]."""
     groups, T = q.shape[1] // k.shape[1], q.shape[2]
     k, v = k.repeat_interleave(groups, 1), v.repeat_interleave(groups, 1)
     if not q.is_cuda:
         age = torch.arange(T, device=q.device)
         age = (age[:, None] - age[None]).float()
-        bias = (log_beta.repeat_interleave(groups, 1)[:, :, None] * age).masked_fill(age < 0, -math.inf)
+        bias = (log_beta.repeat_interleave(groups, 1)[:, :, None] * faded_age(age.clamp_min(0), power, window)).masked_fill(age < 0, -math.inf)
         return F.scaled_dot_product_attention(q, k, v, attn_mask=bias.to(q.dtype))
     from torch.nn.attention.flex_attention import create_block_mask, flex_attention
     if 'call' not in _FLEX:
@@ -68,7 +77,8 @@ def retained_attention(q, k, v, log_beta):
         _FLEX[T] = create_block_mask(_causal, None, None, T, T, device=q.device)
 
     def fade(score, b, h, t, i):
-        return score + log_beta[b, h // groups, i] * (t - i)
+        age = t - i if power == 1 and not window else (t - i).clamp(min=0)
+        return score + log_beta[b, h // groups, i] * faded_age(age, power, window)
     return _FLEX['call'](q, k, v, score_mod=fade, block_mask=_FLEX[T],
                          kernel_options=KERNEL if q.shape[-1] > 128 else None)
 
@@ -105,22 +115,23 @@ def evict(k, v, log_beta, positions, seen: int, budget: int, buffer: int = 1, po
     return k.gather(2, wide), v.gather(2, wide), log_beta.gather(2, keep), positions.gather(2, keep)
 
 
-def _held(log_beta, queries):
+def _held(log_beta, queries, power, window):
     age = queries[:, None] - torch.arange(log_beta.shape[-1], device=log_beta.device)
-    return ((log_beta[:, :, None] * age.clamp_min(0)).exp() * (age >= 0)).sum(-1)
+    return ((log_beta[:, :, None] * faded_age(age.clamp_min(0), power, window)).exp() * (age >= 0)).sum(-1)
 
 
-def soft_count(log_beta, stride: int = 1, chunk: int = 256):
-    """S_t = sum_{i<=t} β_i^(t-i) at every ``stride``-th t (the last one included). -> (S [B,KV,Q], t [Q])."""
+def soft_count(log_beta, stride: int = 1, chunk: int = 256, power: float = 1.0, window: int = 0):
+    """S_t = sum_{i<=t} β_i^((t-i)^power), the newest ``window`` tokens counting fully, at every ``stride``-th t (the last one included). -> (S [B,KV,Q], t [Q])."""
     T = log_beta.shape[-1]
     queries = torch.arange(T - 1, -1, -stride, device=log_beta.device).flip(0)
-    parts = [checkpoint(_held, log_beta, part, use_reentrant=False) if log_beta.requires_grad else _held(log_beta, part)
+    parts = [checkpoint(_held, log_beta, part, power, window, use_reentrant=False) if log_beta.requires_grad
+             else _held(log_beta, part, power, window)
              for part in queries.split(chunk)]
     return torch.cat(parts, -1), queries
 
 
-def capacity_loss(log_beta, budget: int, stride: int = 1):
+def capacity_loss(log_beta, budget: int, stride: int = 1, power: float = 1.0, window: int = 0):
     """Mean over the positions above budget of (S_t - M) / max(t - M, 1); 0 when none is."""
-    held, t = soft_count(log_beta, stride)
+    held, t = soft_count(log_beta, stride, power=power, window=window)
     over = (held - budget).clamp_min(0) / (t - budget).clamp_min(1)
     return over.sum() / (over > 0).sum().clamp_min(1)

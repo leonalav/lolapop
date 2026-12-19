@@ -77,8 +77,10 @@ class HybridConfig:
     retention_budget: int = 0
     retention_buffer: int = 1         # evict once a head holds budget + buffer tokens
     retention_policy: str = 'gate'
-    retention_power: float = 1.0      # eviction score log β * age^power; 1 matches the training path
+    retention_power: float = 1.0      # eviction score log β * age^power
     retention_window: int = 0         # newest tokens that are never evicted
+    retention_fade_power: float = 1.0 # the same two for the fading of the soft training path
+    retention_fade_window: int = 0
 
     def __post_init__(self):
         self.layer_types = list(self.layer_types)
@@ -257,11 +259,11 @@ class GatedAttention(nn.Module):
         self.retention = RetentionGate(c.d_model, c.retention_hidden, c.attn_kv_heads, c.retention_bias)
 
     def _retained(self, x, q, k, v, state, output_state):
-        log_beta = self.retention(x)
+        log_beta, c = self.retention(x), self.config
         if state is None and not output_state:           # whole sequence: the soft training path
             self.log_beta = log_beta                     # read by the capacity loss
-            return retained_attention(q, k, v, log_beta), None
-        c, T = self.config, q.shape[2]
+            return retained_attention(q, k, v, log_beta, c.retention_fade_power, c.retention_fade_window), None
+        T = q.shape[2]
         start = int(state[4]) if state is not None else 0
         positions = torch.arange(start, start + T, device=q.device).expand(*k.shape[:2], T)
         if state is not None:

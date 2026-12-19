@@ -34,7 +34,8 @@ from ..models.retention import POLICIES, capacity_loss
 from .hybrid import TRAIN, Run, load_config, load_transferred, recall_probes
 from .losses import shared_head_kl
 
-RETENTION = dict(keep=[3, 7, 11, 15], budget=256, buffer=128, power=1.0, window=0, hidden=512, bias=12.0, start_from=None, teacher='ungated',
+RETENTION = dict(keep=[3, 7, 11, 15], budget=256, buffer=128, power=1.0, window=0,
+                 fade_power=1.0, fade_window=0, hidden=512, bias=12.0, start_from=None, teacher='ungated',
                  tokens='5M', tokens_per_step=32768, seq_len=8192, micro_batch=1, lr=5e-4, weight_decay=1e-6,
                  lambda_ntp=1.0, lambda_cap=1.0, cap_stride=8, lookup_share=0.5, lookup_facts=8, checkpoint_blocks=False,
                  eval_sequences=8, eval_every=40, chunk=128, probes=200, distances=[1024, 4096, 8192])
@@ -75,7 +76,8 @@ def build(run: Run, transferred=None):
     base.eval().requires_grad_(False)
     base.set_compiled(run.s['compiled'] and run.device.type == 'cuda')
     torch.manual_seed(s['seed'])
-    gated = add_retention(base, **{k: s[k] for k in ('hidden', 'bias', 'budget', 'buffer', 'power', 'window')})
+    gated = add_retention(base, **{k: s[k] for k in ('hidden', 'bias', 'budget', 'buffer', 'power', 'window', 'fade_power',
+                                                  'fade_window')})
     return base, gated
 
 
@@ -214,7 +216,8 @@ def train(config: Dict, variant: str, donor=None, max_steps=None, transferred=No
                 hidden = gated(ids, prefix=(first, below))['hidden']
                 loss, ce, kl, _ = shared_head_kl(hidden, target, run.donor.embed_tokens.weight, labels, 1. / count,
                                                  s['lambda_ntp'] / count, s['head_chunk'])
-            cap = sum(capacity_loss(gated.layers[i].mixer.log_beta, s['budget'], s['cap_stride']) for i in layers)
+            cap = sum(capacity_loss(gated.layers[i].mixer.log_beta, s['budget'], s['cap_stride'], s['fade_power'],
+                                    s['fade_window']) for i in layers)
             ((loss + s['lambda_cap'] * cap) / s['accum']).backward()
             kind = 'lookup' if lookup else 'text'
             for key, value in ((f'kl_{kind}', kl / count), (f'ce_{kind}', ce / count), (f'n_{kind}', 1.),

@@ -9,7 +9,7 @@ apply it to those layers only and leave the others at 1:0. ``trace`` and ``sweep
 probes with another seed, over validation text that the standard score does not read; ``report`` uses the standard 200
 probes and 8 text windows of ``src.training.retention score``. Output: <output>/logs/eviction_<command>_<variant>.jsonl.
 
-``trace`` uses the rule 1:0 and follows the 5 digits of the asked code in every gated layer and K/V head. At the moment a digit is evicted:
+``trace`` uses the first of ``--rules`` (default 1:0) and follows the 5 digits of the asked code in every gated layer and K/V head. At the moment a digit is evicted:
   rank   tokens seen so far with a larger log β. rank < budget: keeping the best log β would have kept it (lost on age);
          otherwise the gate itself rated it too low (lost on log β).
 It also repeats the probes with the code's statement protected from eviction (everywhere, and in one layer at a time
@@ -110,7 +110,7 @@ def read(run, model, ids, start, chunk):
 
 
 @torch.no_grad()
-def trace(run, model, probes, distance, budget, chunk, batch):
+def trace(run, model, probes, distance, budget, chunk, batch, power=1., window=0, oracles=True):
     layers, size = list(gates(model)), 5
     records, protected = [], defaultdict(int)
     for rows, start in batches(probes, batch):
@@ -119,7 +119,7 @@ def trace(run, model, probes, distance, budget, chunk, batch):
         length = len(rows[0]) - start
         digits = torch.tensor([[s + length - size + j for j in range(size)] for s in spans], device=run.device)
         assert int(digits.max()) < chunk and all(s < start for s in spans)
-        with Cache(model, budget, power=1., window=0), watch_gates(model) as seen:
+        with Cache(model, budget, power=power, window=window), watch_gates(model) as seen:
             right, history = read(run, model, ids, start, chunk)
         before = [(n, kept) for n, kept in history if n < start]            # what the question can still read
         for i in layers:
@@ -148,12 +148,13 @@ def trace(run, model, probes, distance, budget, chunk, batch):
         statement = torch.zeros_like(ids, dtype=torch.bool)
         for b, s in enumerate(spans):
             statement[b, max(0, s - 8):s + length] = True
-        for name, safe in {'all': layers, **{f'all but {i}': [j for j in layers if j != i] for i in layers}}.items():
-            with Cache(model, budget, power=1., window=0), watch_gates(model, {i: statement for i in safe}):
+        sets = {'all': layers, **{f'all but {i}': [j for j in layers if j != i] for i in layers}} if oracles else {}
+        for name, safe in sets.items():
+            with Cache(model, budget, power=power, window=window), watch_gates(model, {i: statement for i in safe}):
                 protected[name] += int(read(run, model, ids, start, chunk)[0].sum())
     per_probe = len(layers) * run.donor.config.attn_kv_heads
     exact = sum(r['right'] for r in records) / per_probe / len(probes)
-    run.log('trace', distance=distance, probes=len(probes), exact=exact,
+    run.log('trace', distance=distance, power=power, window=window, probes=len(probes), exact=exact,
             protected={k: v / len(probes) for k, v in protected.items()})
     for i in layers:
         for h in range(run.donor.config.attn_kv_heads):
@@ -173,7 +174,7 @@ def trace(run, model, probes, distance, budget, chunk, batch):
                     top_budget_at_end=float((torch.tensor([r['final_rank'] for r in rs]) < budget).float().mean()),
                     log_beta=q('log_beta'), survivors=q('survivors_median'), survivors_old=q('survivors_old'),
                     all=q('all_median'), recent_share=q('recent_share'))
-            run.log('trace_head', distance=distance, layer=i, head=h, **row)
+            run.log('trace_head', distance=distance, power=power, window=window, layer=i, head=h, **row)
     return records
 
 
@@ -200,6 +201,7 @@ def main():
     parser.add_argument('--config', required=True)
     parser.add_argument('--variant', required=True)
     parser.add_argument('--rules', type=rule, nargs='+', default=SWEEP)
+    parser.add_argument('--no-oracles', action='store_true', help='trace: skip the protected repeats')
     parser.add_argument('--count', type=int, default=100, help='trace, sweep: probes per distance')
     parser.add_argument('--distances', type=int, nargs='+')
     parser.add_argument('--batch', type=int, default=8)
@@ -226,7 +228,8 @@ def main():
     distances = args.distances or (s['distances'] if standard else [4096, 8192])
     probes = {d: recall_probes(tokenizer, filler, d, count, seed=seed) for d in distances}
     if args.command == 'trace':
-        records = {d: trace(run, model, p, d, s['budget'], s['chunk'], args.batch) for d, p in probes.items()}
+        records = {d: trace(run, model, p, d, s['budget'], s['chunk'], args.batch, *args.rules[0][:2],
+                            not args.no_oracles) for d, p in probes.items()}
         torch.save(records, run.directory / 'records.pt')
         return
     scores = text(run, base, model, windows, s['budget'], args.rules)

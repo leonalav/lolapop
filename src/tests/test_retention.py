@@ -23,24 +23,25 @@ def gated(bias=40., **settings):
     return base, add_retention(base, hidden=16, bias=bias, **settings)
 
 
-def dense(q, k, v, log_beta):
+def dense(q, k, v, log_beta, power=1., window=0):
     groups, T = q.shape[1] // k.shape[1], q.shape[2]
     k, v, fade = (t.repeat_interleave(groups, 1) for t in (k, v, log_beta))
     age = torch.arange(T, device=q.device)[:, None] - torch.arange(T, device=q.device)
-    scores = q @ k.transpose(-1, -2) / q.shape[-1] ** 0.5 + fade[:, :, None] * age
+    scores = q @ k.transpose(-1, -2) / q.shape[-1] ** 0.5 + fade[:, :, None] * (age.clamp_min(0).float() ** power * (age >= window))
     return scores.masked_fill(age < 0, -torch.inf).softmax(-1) @ v
 
 
 @pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason='needs CUDA'))])
 @pytest.mark.parametrize('size', [16, 256])                        # 256: the donor's head size
-def test_soft_attention_and_its_gradient(device, size):
+@pytest.mark.parametrize('rule', [(1., 0), (0.25, 64)])
+def test_soft_attention_and_its_gradient(device, size, rule):
     torch.manual_seed(0)
     full = device == 'cuda' and size == 256                        # the kernels and precision of real training
     T, dtype = (2048, torch.bfloat16) if full else (128, torch.float32)
     q, k, v = (torch.randn(2, h, T, size, device=device, dtype=dtype) for h in (4, 2, 2))
     fade = (-torch.rand(2, 2, T, device=device) * 0.1).requires_grad_(True)
-    out, expected = retained_attention(q, k, v, fade).float(), dense(q.float(), k.float(), v.float(), fade)
+    out, expected = retained_attention(q, k, v, fade, *rule).float(), dense(q.float(), k.float(), v.float(), fade, *rule)
     assert (out - expected).norm() < (2e-2 if full else 1e-5) * expected.norm()
     probe = torch.randn_like(out)
     a, b = (torch.autograd.grad((t * probe).sum(), fade)[0] for t in (out, expected))
@@ -122,6 +123,9 @@ def test_soft_count_and_capacity_loss():
     held, t = soft_count(fade, chunk=7)
     assert torch.allclose(held, expected, atol=1e-5) and t.tolist() == list(range(30))
     assert soft_count(fade, stride=4)[1].tolist() == list(range(1, 30, 4))
+    age = t[:, None] - t
+    by_rule = ((fade[:, :, None] * age.clamp_min(0).float() ** .25 * (age >= 3)).exp() * (age >= 0)).sum(-1)
+    assert torch.allclose(soft_count(fade, power=.25, window=3)[0], by_rule, atol=1e-5)
     over = (expected - 4).clamp_min(0) / (torch.arange(30) - 4).clamp_min(1)
     loss = capacity_loss(fade, 4)
     assert loss.item() == pytest.approx((over.sum() / (over > 0).sum()).item(), rel=1e-5)
