@@ -10,6 +10,9 @@ mixer (or a finished distillation run, ``start_from``), plus a gate on each kept
          + the same two terms on the answers of lookup windows    (``src.data.lookup``)
          + lambda_cap sum over gated layers of the capacity loss  (``src.models.retention``)
 
+With ``fold`` the gates come frozen from ``gates_from`` and only the fold-ins (``src.models.fold``) train, without the
+capacity loss and with the evictions of inference; 'soft' and 'gate' scores are then the same model run two ways.
+
 ``score`` stores at most ``budget`` tokens per K/V head while it reads in chunks, with the gate and with the
 'recent' and 'sink' (first tokens + recent) baselines, against the same model with its full cache: recall and KL/CE on long windows.
 """
@@ -35,7 +38,7 @@ from .hybrid import TRAIN, Run, load_config, load_transferred, recall_probes
 from .losses import shared_head_kl
 
 RETENTION = dict(keep=[3, 7, 11, 15], budget=256, buffer=128, power=1.0, window=0,
-                 fade_power=1.0, fade_window=0, hidden=512, bias=12.0, start_from=None, teacher='ungated',
+                 fade_power=1.0, fade_window=0, fold=False, gates_from=None, hidden=512, bias=12.0, start_from=None, teacher='ungated',
                  tokens='5M', tokens_per_step=32768, seq_len=8192, micro_batch=1, lr=5e-4, weight_decay=1e-6,
                  lambda_ntp=1.0, lambda_cap=1.0, cap_stride=8, lookup_share=0.5, lookup_facts=8, checkpoint_blocks=False,
                  eval_sequences=8, eval_every=40, chunk=128, probes=200, distances=[1024, 4096, 8192])
@@ -76,8 +79,13 @@ def build(run: Run, transferred=None):
     base.eval().requires_grad_(False)
     base.set_compiled(run.s['compiled'] and run.device.type == 'cuda')
     torch.manual_seed(s['seed'])
-    gated = add_retention(base, **{k: s[k] for k in ('hidden', 'bias', 'budget', 'buffer', 'power', 'window', 'fade_power',
-                                                  'fade_window')})
+    gated = add_retention(base, chunk=s['chunk'], **{k: s[k] for k in ('hidden', 'bias', 'budget', 'buffer', 'power', 'window', 'fade_power',
+                                                  'fade_window', 'fold')})
+    if s['gates_from']:                                        # frozen gates of a finished run
+        path = run.output / s['gates_from'] / 'final.pt'
+        if not path.exists() and run.hub is not None:
+            run.hub.fetch_latest(s['gates_from'], path.parent)
+        restore_gates(gated, read_hybrid(path), parts=('retention',))
     return base, gated
 
 
@@ -116,7 +124,7 @@ class Cache:
 
 
 @torch.no_grad()
-def text_scores(run: Run, base, gated, budget: int):
+def text_scores(run: Run, base, gated, budget: int, policies=POLICIES):
     """Held-out CE and KL: the ungated model against the donor; soft gates and both policies against the ungated model."""
     totals, count = defaultdict(float), 0
     weight, head = run.donor.embed_tokens.weight, run.s['head_chunk']
@@ -125,7 +133,7 @@ def text_scores(run: Run, base, gated, budget: int):
         with run.autocast():
             donor, full = run.donor(ids)['hidden'], base(ids)['hidden']
             rows = {'full': (full, donor), 'soft': (gated(ids)['hidden'], full)}
-            for policy in POLICIES:
+            for policy in policies:
                 with Cache(gated, budget, policy):
                     rows[policy] = (stream_hidden(gated, ids, run.s['chunk']), full)
             for name, (hidden, target) in rows.items():
@@ -170,7 +178,11 @@ def train(config: Dict, variant: str, donor=None, max_steps=None, transferred=No
     tokenizer = tokenizer or load_tokenizer(DONOR_REPO)
     gated.checkpoint_blocks = s['checkpoint_blocks']
     layers, teacher = gates(gated), run.donor if s['teacher'] == 'donor' else base
-    parameters = [p for gate in layers.values() for p in gate.parameters()]
+    if s['fold']:                                              # the gates stay as they are, only the fold-ins train
+        for gate in layers.values():
+            gate.requires_grad_(False)
+    trained = [gated.layers[i].mixer.fold for i in layers] if s['fold'] else list(layers.values())
+    parameters = [p for module in trained for p in module.parameters()]
     optimizer = torch.optim.AdamW(parameters, lr=s['lr'], betas=(0.9, 0.95), eps=1e-10, weight_decay=s['weight_decay'],
                                   fused=run.device.type == 'cuda')     # gate gradients start at 1 - β ~ 1e-6
     # Layers below ``first`` run once, in the teacher: the student's are the same ones. That holds below the first gate
@@ -216,7 +228,7 @@ def train(config: Dict, variant: str, donor=None, max_steps=None, transferred=No
                 hidden = gated(ids, prefix=(first, below))['hidden']
                 loss, ce, kl, _ = shared_head_kl(hidden, target, run.donor.embed_tokens.weight, labels, 1. / count,
                                                  s['lambda_ntp'] / count, s['head_chunk'])
-            cap = sum(capacity_loss(gated.layers[i].mixer.log_beta, s['budget'], s['cap_stride'], s['fade_power'],
+            cap = torch.zeros((), device=run.device) if s['fold'] else sum(capacity_loss(gated.layers[i].mixer.log_beta, s['budget'], s['cap_stride'], s['fade_power'],
                                     s['fade_window']) for i in layers)
             ((loss + s['lambda_cap'] * cap) / s['accum']).backward()
             kind = 'lookup' if lookup else 'text'
@@ -236,15 +248,18 @@ def train(config: Dict, variant: str, donor=None, max_steps=None, transferred=No
         return {**totals, 'grad_norm': norm, 'lr': run.lr(s['lr']), 'skipped': not finite}
 
     def evaluate():
-        return text_scores(run, base, gated, s['budget'])
+        return text_scores(run, base, gated, s['budget'], ('gate',) if s['fold'] else POLICIES)
 
     return run, gated, run.loop(train_step, evaluate, save, max_steps)
 
 
-def restore_gates(model, state):
-    for i, gate in gates(model).items():
-        prefix = f'layers.{i}.self_attn.retention.'
-        gate.load_state_dict({k[len(prefix):]: v for k, v in state['model'].items() if k.startswith(prefix)})
+def restore_gates(model, state, parts=('retention', 'fold')):
+    """Load the gates, and the fold-ins when the model has them, from a checkpoint."""
+    for i in gates(model):
+        for part in parts:
+            module, prefix = getattr(model.layers[i].mixer, part), f'layers.{i}.self_attn.{part}.'
+            if module is not None:
+                module.load_state_dict({k[len(prefix):]: v for k, v in state['model'].items() if k.startswith(prefix)})
 
 
 def score(config: Dict, variant: str, donor=None, transferred=None, tokenizer=None, budgets=None) -> Dict:

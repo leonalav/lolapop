@@ -25,7 +25,8 @@ State. Every layer accepts an initial state and returns the final one, so prefil
 are the same code. A delta layer's state is S plus the last conv_kernel-1 pre-convolution inputs
 (constant size); an attention layer's is its K/V cache (grows by 2 · kv_heads · head_dim per token).
 Layers in ``retention_layers`` have a retention gate (``retention.py``) and keep at most ``retention_budget``
-tokens per K/V head between calls (0 = all); their state also holds log β, positions and the tokens seen.
+tokens per K/V head between calls (0 = all); their state also holds log β, positions, the tokens seen and,
+with ``retention_fold``, the state that evicted tokens are folded into.
 Core iterations all read the committed states; the last iteration's states are committed. As in
 ``equilibrium.py``, parallel and token-by-token runs agree at the loop's fixed point (and always
 for one iteration).
@@ -42,7 +43,9 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from .equilibrium import _fla_chunk, _fla_step, delta_rule_reference
-from .retention import RetentionGate, evict, retained_attention, stored_attention
+from .fold import FoldIn
+from .retention import (RetentionGate, choose, evicting_attention, pick, plan_evictions, retained_attention,
+                        stored_attention)
 
 DELTA, ATTENTION = 'delta', 'attention'
 
@@ -81,6 +84,8 @@ class HybridConfig:
     retention_window: int = 0         # newest tokens that are never evicted
     retention_fade_power: float = 1.0 # the same two for the fading of the soft training path
     retention_fade_window: int = 0
+    retention_fold: bool = False      # evicted tokens go into a Gated DeltaNet state (``fold.py``)
+    retention_chunk: int = 128        # with fold: the whole-sequence path replays evictions after every such chunk
 
     def __post_init__(self):
         self.layer_types = list(self.layer_types)
@@ -252,16 +257,36 @@ class GatedAttention(nn.Module):
         self.o_proj = _Weight(c.d_model, self.heads * self.dim)
         self.q_norm = _Weight(self.dim, fill=0.0)
         self.k_norm = _Weight(self.dim, fill=0.0)
-        self.retention, self.config, self.log_beta = None, c, None
+        self.retention, self.fold, self.config, self.log_beta = None, None, c, None
 
     def add_retention(self):
         c = self.config
         self.retention = RetentionGate(c.d_model, c.retention_hidden, c.attn_kv_heads, c.retention_bias)
+        if c.retention_fold:
+            self.fold = FoldIn(c.attn_heads, c.attn_kv_heads, c.attn_head_dim)
+
+    def _rule(self):
+        c = self.config
+        return dict(budget=c.retention_budget, buffer=c.retention_buffer, policy=c.retention_policy,
+                    power=c.retention_power, window=c.retention_window)
+
+    def _folded(self, q, k, v, log_beta):
+        """Whole sequence with the evictions and folds of reading it ``retention_chunk`` tokens at a time."""
+        chunk = self.config.retention_chunk
+        last, evicted = plan_evictions(log_beta, chunk, **self._rule())
+        kept, S, parts = evicting_attention(q, k, v, last, chunk), None, []
+        for asked, read, gone in zip(q.split(chunk, 2), kept.split(chunk, 2), evicted):
+            parts.append(self.fold.read(S, asked, read))
+            if gone is not None:
+                S = self.fold.write(S, pick(k, gone), pick(v, gone))
+        return torch.cat(parts, 2)
 
     def _retained(self, x, q, k, v, state, output_state):
         log_beta, c = self.retention(x), self.config
         if state is None and not output_state:           # whole sequence: the soft training path
             self.log_beta = log_beta                     # read by the capacity loss
+            if self.fold is not None:
+                return self._folded(q, k, v, log_beta), None
             return retained_attention(q, k, v, log_beta, c.retention_fade_power, c.retention_fade_window), None
         T = q.shape[2]
         start = int(state[4]) if state is not None else 0
@@ -270,11 +295,17 @@ class GatedAttention(nn.Module):
             k, v = torch.cat([state[0].to(k.dtype), k], 2), torch.cat([state[1].to(v.dtype), v], 2)
             log_beta, positions = torch.cat([state[2], log_beta], 2), torch.cat([state[3], positions], 2)
         o = stored_attention(q, k, v, positions, start)
+        S = state[5] if state is not None and len(state) > 5 else None
+        if self.fold is not None:
+            o = self.fold.read(S, q, o)
         if not output_state:
             return o, None
-        kept = evict(k, v, log_beta, positions, start + T, c.retention_budget, c.retention_buffer, c.retention_policy,
-                     c.retention_power, c.retention_window)
-        return o, (*kept, torch.tensor(start + T))
+        stored, chosen = (k, v, log_beta, positions), choose(log_beta, positions, start + T, **self._rule())
+        if chosen is not None:
+            if self.fold is not None:
+                S = self.fold.write(S, pick(k, chosen[1]), pick(v, chosen[1]))
+            stored = tuple(pick(t, chosen[0]) for t in stored)
+        return o, (*stored, torch.tensor(start + T), *(() if S is None else (S,)))
 
     def forward(self, x, state=None, output_state=False, rope=None):
         q, k, v, gate = _call('attention_pre', self.compiled)(

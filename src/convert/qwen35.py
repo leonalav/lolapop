@@ -178,7 +178,8 @@ def add_retention(model: HybridLM, layers: Iterable[int] = None, **settings) -> 
             block, mixer = copy.copy(block), copy.copy(block.mixer)
             mixer._modules, mixer.config = dict(mixer._modules), config
             mixer.add_retention()
-            mixer.retention.to(mixer.q_proj.weight.device)
+            for new in filter(None, (mixer.retention, mixer.fold)):
+                new.to(mixer.q_proj.weight.device)
             block._modules = {**block._modules, 'self_attn': mixer}
         blocks.append(block)
     gated._modules['layers'] = torch.nn.ModuleList(blocks)

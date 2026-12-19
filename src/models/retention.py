@@ -55,6 +55,16 @@ def _causal(b, h, q, kv):
 _FLEX = {}
 
 
+def _flex(T: int, device):
+    """-> (compiled flex attention, causal block mask)."""
+    from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+    if 'call' not in _FLEX:
+        _FLEX['call'] = torch.compile(flex_attention, dynamic=False)
+    if T not in _FLEX:
+        _FLEX[T] = create_block_mask(_causal, None, None, T, T, device=device)
+    return _FLEX['call'], _FLEX[T]
+
+
 def faded_age(age, power: float = 1.0, window: int = 0):
     """What log β is multiplied by at an age >= 0: age^power, and 0 for the newest ``window`` tokens."""
     grown = age if power == 1 else age.float() ** power
@@ -70,17 +80,12 @@ def retained_attention(q, k, v, log_beta, power: float = 1.0, window: int = 0):
         age = (age[:, None] - age[None]).float()
         bias = (log_beta.repeat_interleave(groups, 1)[:, :, None] * faded_age(age.clamp_min(0), power, window)).masked_fill(age < 0, -math.inf)
         return F.scaled_dot_product_attention(q, k, v, attn_mask=bias.to(q.dtype))
-    from torch.nn.attention.flex_attention import create_block_mask, flex_attention
-    if 'call' not in _FLEX:
-        _FLEX['call'] = torch.compile(flex_attention, dynamic=False)
-    if T not in _FLEX:
-        _FLEX[T] = create_block_mask(_causal, None, None, T, T, device=q.device)
+    attend, blocks = _flex(T, q.device)
 
     def fade(score, b, h, t, i):
         age = t - i if power == 1 and not window else (t - i).clamp(min=0)
         return score + log_beta[b, h // groups, i] * faded_age(age, power, window)
-    return _FLEX['call'](q, k, v, score_mod=fade, block_mask=_FLEX[T],
-                         kernel_options=KERNEL if q.shape[-1] > 128 else None)
+    return attend(q, k, v, score_mod=fade, block_mask=blocks, kernel_options=KERNEL if q.shape[-1] > 128 else None)
 
 
 def stored_attention(q, k, v, positions, start: int):
@@ -92,17 +97,17 @@ def stored_attention(q, k, v, positions, start: int):
                                           attn_mask=mask)
 
 
-def evict(k, v, log_beta, positions, seen: int, budget: int, buffer: int = 1, policy: str = 'gate',
-          power: float = 1.0, window: int = 0):
-    """Each K/V head keeps its ``budget`` best tokens, in order; nothing happens below budget + buffer.
+def choose(log_beta, positions, seen: int, budget: int, buffer: int = 1, policy: str = 'gate',
+           power: float = 1.0, window: int = 0):
+    """-> (kept, evicted) indices [B,KV,·] into the stored tokens, in order, or None below budget + buffer.
 
-    ``power`` and ``window`` only apply to the 'gate' policy: score log β * age^power, newest ``window`` tokens kept."""
+    Each K/V head keeps its ``budget`` best tokens. ``power`` and ``window`` only apply to the 'gate' policy: score log β * age^power, newest ``window`` tokens kept."""
     if policy not in POLICIES:
         raise ValueError(f'policy must be one of {POLICIES}')
     if power < 0 or window < 0 or 0 < budget <= window:
         raise ValueError('power and window must be >= 0, and window below budget')
-    if budget <= 0 or k.shape[2] < budget + buffer:
-        return k, v, log_beta, positions
+    if budget <= 0 or positions.shape[2] < budget + buffer:
+        return None
     if policy == 'gate':
         age = seen + 1 - positions
         score = log_beta * (age if power == 1 else age.float() ** power)
@@ -111,8 +116,57 @@ def evict(k, v, log_beta, positions, seen: int, budget: int, buffer: int = 1, po
     else:
         score = positions + (seen if policy == 'sink' else 0) * (positions < SINK)
     keep = score.topk(budget, -1).indices.sort(-1).values
-    wide = keep[..., None].expand(-1, -1, -1, k.shape[-1])
-    return k.gather(2, wide), v.gather(2, wide), log_beta.gather(2, keep), positions.gather(2, keep)
+    out = torch.ones_like(positions, dtype=torch.bool).scatter(2, keep, False)
+    return keep, out.nonzero()[:, -1].view(*out.shape[:2], -1)
+
+
+def pick(t, index):
+    """Tokens ``index`` [B,KV,N] of t [B,KV,T] or [B,KV,T,D]."""
+    return t.gather(2, index if t.dim() == 3 else index[..., None].expand(-1, -1, -1, t.shape[-1]))
+
+
+def evict(k, v, log_beta, positions, seen: int, budget: int, buffer: int = 1, policy: str = 'gate',
+          power: float = 1.0, window: int = 0):
+    """The stored tokens that stay (see ``choose``)."""
+    chosen = choose(log_beta, positions, seen, budget, buffer, policy, power, window)
+    stored = (k, v, log_beta, positions)
+    return stored if chosen is None else tuple(pick(t, chosen[0]) for t in stored)
+
+
+@torch.no_grad()
+def plan_evictions(log_beta, chunk: int, **rule):
+    """The evictions of a whole sequence read ``chunk`` tokens at a time.
+
+    -> (last [B,KV,T]: the last chunk that can read each token, evicted: per chunk the positions [B,KV,N] that leave
+    after it, or None). ``rule``: budget, buffer, policy, power, window."""
+    B, KV, T = log_beta.shape
+    last = torch.full((B, KV, T), (T - 1) // chunk, device=log_beta.device)
+    stored, evicted = last.new_zeros(B, KV, 0), []
+    for c, new in enumerate(torch.arange(T, device=log_beta.device).split(chunk)):
+        stored = torch.cat([stored, new.expand(B, KV, -1)], 2)
+        chosen = choose(log_beta.gather(2, stored), stored, int(new[-1]) + 1, **rule)
+        if chosen is None:
+            evicted.append(None)
+            continue
+        evicted.append(stored.gather(2, chosen[1]))
+        last.scatter_(2, evicted[-1], c)
+        stored = stored.gather(2, chosen[0])
+    return last, evicted
+
+
+def evicting_attention(q, k, v, last, chunk: int):
+    """Attention of a whole sequence in which each token is only visible up to chunk ``last`` (``plan_evictions``)."""
+    groups, T = q.shape[1] // k.shape[1], q.shape[2]
+    k, v = k.repeat_interleave(groups, 1), v.repeat_interleave(groups, 1)
+    if not q.is_cuda:
+        t = torch.arange(T, device=q.device)
+        mask = (t[:, None] >= t) & ((t // chunk)[:, None] <= last[:, :, None])
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask.repeat_interleave(groups, 1))
+    attend, blocks = _flex(T, q.device)
+
+    def visible(score, b, h, t, i):
+        return torch.where(t // chunk <= last[b, h // groups, i], score, -math.inf)
+    return attend(q, k, v, score_mod=visible, block_mask=blocks, kernel_options=KERNEL if q.shape[-1] > 128 else None)
 
 
 def _held(log_beta, queries, power, window):
