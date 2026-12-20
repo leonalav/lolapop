@@ -1,0 +1,4 @@
+# A0 with the LoRA rank that gives about as many trainable parameters as A2 (PLAN Task 9 step 6).
+defaults: base.yaml
+arm: direct
+lora_r: auto
