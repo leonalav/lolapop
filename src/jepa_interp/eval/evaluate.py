@@ -77,6 +77,62 @@ class TextArm:
                       'hit_token_limit': sum(r['gen_tokens'] >= max_new for r in rows) / len(rows)}
 
 
+class LatentArm:
+    """A2 and A3: program -> features -> k silent iterations -> interpreter. Only the answer is decoded."""
+
+    def __init__(self, run: Path, config):
+        import yaml
+        from ..models.backbone import feature_layers, text_config
+        from ..models.interpreter import Interpreter
+        from ..models.predictor import LatentModel
+        from ..models.target import TargetEncoder
+        from ..train.common import load_trainable
+        from ..train.latent import Encoder
+        frozen, self.tokenizer = load_backbone(config)
+        target, c = yaml.safe_load((run / 'target.yaml').read_text()), text_config(frozen)
+        layer = feature_layers(config, frozen)[0]
+        self.encoder = Encoder(frozen, self.tokenizer, layer)
+        self.targets = TargetEncoder(frozen, self.tokenizer, target['layer'], target['mode'], config.m_slots)
+        self.latent = LatentModel(c.hidden_size, config.d_pred, self.targets.m).cuda().eval()
+        load_trainable({'latent': self.latent}, torch.load(run / 'predictor.pt', weights_only=True))
+        model = load_backbone(config)[0]
+        self.interpreter = Interpreter(model, self.tokenizer, c.hidden_size, config.lora_r, config.lora_alpha)
+        load_trainable({'interpreter': self.interpreter}, torch.load(run / 'interpreter.pt', weights_only=True))
+        self.interpreter.eval()
+        self.config, self.n_params, self.l_x_frac = config, frozen.num_parameters(), layer / c.num_hidden_layers
+        self.pred_params = sum(p.numel() for p in self.latent.parameters())
+
+    @torch.no_grad()
+    def evaluate(self, examples, k: int) -> tuple[list[dict], dict]:
+        from .diagnostics import latent_nn_em, round_trip_cos
+        tokens = self.encoder.tokens(examples)
+        order = sorted(range(len(examples)), key=lambda i: len(tokens[i][0]))
+        rows, states, start = [None] * len(examples), [], time.perf_counter()
+        for begin in range(0, len(order), BATCH):
+            part = order[begin:begin + BATCH]
+            with torch.autocast('cuda', torch.bfloat16):
+                S = self.latent(*self.encoder([tokens[i] for i in part]), k)
+            ones = torch.ones(S.shape[:2], device=S.device)          # the answer's length is not given away
+            out = self.interpreter.generate_ids(S.float(), ones, self.config.max_new_short)
+            states.append(S.float())
+            for i, text, count in zip(part, *decode(self.tokenizer, out)):
+                prompt = sum(map(len, tokens[i]))
+                rows[i] = {'id': examples[i].id, 'pred_text': text, 'correct': exact_match(text, examples[i].answer),
+                           'gen_tokens': count,
+                           'flops': inference_flops('latent', self.n_params, prompt, count, l_x_frac=self.l_x_frac,
+                                                    pred_params=self.pred_params, k=k, m=S.shape[1])}
+        wall = time.perf_counter() - start
+        S_hat = torch.cat(states)
+        ones = torch.ones(S_hat.shape[:2], device=S_hat.device)
+        nearest = latent_nn_em(S_hat, ones, sorted({e.answer_str for e in examples}), self.targets)
+        cos = round_trip_cos(S_hat, ones, [rows[i]['pred_text'] for i in order], self.targets).tolist()
+        for i, pick, c in zip(order, nearest, cos):
+            rows[i] |= {'latent_nn': pick, 'latent_correct': pick == examples[i].answer_str, 'round_trip_cos': c}
+        mean = lambda key: sum(r[key] for r in rows) / len(rows)
+        return rows, {'wall_s': wall, 'k': k, 'latent_nn_em': 100 * mean('latent_correct'),
+                      'round_trip_cos_mean': mean('round_trip_cos')}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--run', type=Path, required=True)
@@ -87,16 +143,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     config = load_config(str(args.run / 'config.yaml'))
     suffix = (f'_max{args.max_new}' if args.max_new else '') + (f'_first{args.limit}' if args.limit else '')
-    if config.arm not in ('direct', 'cot'):
-        raise SystemExit(f'arm {config.arm!r} is not supported yet')
-    arm = None
+    latent, arm = config.arm == 'latent', None
     for split in args.split:
-        name = split + suffix
-        if (args.run / f'summary_{name}.json').exists():
-            print(f'{name} is done')
-            continue
-        arm = arm or TextArm(args.run, config)
-        write(args.run, name, *arm.evaluate(read_split(config.data_dir, split)[:args.limit], args.max_new))
+        for k in (args.k or [1, 2, 4, 8, 16]) if latent else [None]:
+            name = split + suffix + (f'_k{k}' if latent else '')
+            if (args.run / f'summary_{name}.json').exists():
+                print(f'{name} is done')
+                continue
+            arm = arm or (LatentArm if latent else TextArm)(args.run, config)
+            write(args.run, name, *arm.evaluate(read_split(config.data_dir, split)[:args.limit], k if latent else args.max_new))
 
 
 if __name__ == '__main__':

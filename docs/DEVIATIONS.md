@@ -16,3 +16,9 @@ Recorded when made, with what was known at the time. Gate thresholds are never c
    on this L4 because most GPU time went to small elementwise kernels limited by memory bandwidth. `train/fused.py` runs
    the same computation (tested against it, checkpointing on) at 4,560 tokens/s. Two epochs are still about 1.8 h for A0
    and 3.6 h for A1, against 0.7 h and 1.4 h planned.
+7. **End slot in T2 targets.** The loss covers valid slots only and Qwen is causal, so 1, 17 and 173 share the same first
+   slot and a prediction would not say where the answer stops. T2 therefore has one more valid slot, the state of an
+   end-of-text token (none for a full 16-token answer). At test time the interpreter gets all 16 slots and no length.
+8. **The interpreter layer-normalizes its input state.** The JEPA loss ignores scale, so the scale of a prediction is
+   arbitrary and would differ from that of the true targets the interpreter is trained on.
+9. **Predictor size** is 16.3M parameters with the PLAN's dimensions (the PRD says about 20M).
