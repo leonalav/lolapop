@@ -1,0 +1,23 @@
+# JEPA interpreter study, shared by every arm (docs/PRD.md). One NVIDIA L4, 24 GB.
+model_id: Qwen/Qwen3.5-0.8B               # fallback: Qwen/Qwen3-0.6B
+model_revision: 2fc06364715b967f1860aea9cf38778875588b17
+# 24 layers. l_x = 18 and l_y = 12 by the 0.75 / 0.5 rule. The recall scan (reports/qwen35/recall_layers.jsonl)
+# supports l_x: attention layers 3, 7, 11 and 15 carry in-context lookup and 19 and 23 add none, so features
+# after 18 layers contain all of it.
+l_x: null
+l_y: null
+m_slots: 16
+d_pred: 512
+lora_r: 16
+lora_alpha: 32
+max_prompt: 384
+max_trace: 300
+max_new_cot: 320
+max_new_short: 24
+seed: 0
+data_dir: data/programs
+run_dir: runs
+n_train: 40000
+n_val: 1000
+n_test: 3000
+train: {lr: 2.0e-4, batch_size: 32, grad_accum: 1, epochs: 2, warmup_ratio: 0.03}

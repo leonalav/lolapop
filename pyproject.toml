@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jepa-interp"
+version = "0.1.0"
+description = "JEPA latent world model with a language interpreter (feasibility study)"
+requires-python = ">=3.11"
+# Torch and the FLA kernels come from requirements-gpu.txt: they must match the machine's CUDA build.
+dependencies = ["transformers>=5.0", "peft", "pyyaml", "numpy", "matplotlib"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["jepa_interp*"]          # the Lolapop-EQ modules next to it are imported as `src.*`, not installed

@@ -1,0 +1,8 @@
+# End-to-end debugging only.
+defaults: base.yaml
+data_dir: data/smoke
+run_dir: runs/smoke
+n_train: 334
+n_val: 32
+n_test: 32
+train: {batch_size: 16, epochs: 1, max_steps: 50}
