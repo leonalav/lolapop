@@ -1,0 +1,10 @@
+{
+ "mode": "slots",
+ "layer": 12,
+ "em": 100.0,
+ "n": 3000,
+ "em_on_answers_not_in_train": 100.0,
+ "n_not_in_train": 196,
+ "final_loss": 8.774020243436097e-06,
+ "trainable_parameters": 12921856
+}

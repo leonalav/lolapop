@@ -1,0 +1,9 @@
+{
+ "n": 3000,
+ "em": 27.366666666666667,
+ "mean_gen_tokens": 6.639,
+ "mean_flops": 395759733814.69867,
+ "wall_s": 177.90916471200035,
+ "max_new_tokens": 24,
+ "hit_token_limit": 0.0
+}

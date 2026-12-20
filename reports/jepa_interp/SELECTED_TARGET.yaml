@@ -1,0 +1,3 @@
+mode: slots
+layer: 12
+interpreter: runs/g2/slots_L12/interpreter.pt

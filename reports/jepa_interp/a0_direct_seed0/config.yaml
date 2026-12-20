@@ -1,0 +1,27 @@
+model_id: Qwen/Qwen3.5-0.8B
+model_revision: 2fc06364715b967f1860aea9cf38778875588b17
+l_x: null
+l_y: null
+m_slots: 16
+d_pred: 512
+lora_r: 16
+lora_alpha: 32
+max_prompt: 384
+max_trace: 300
+max_new_cot: 320
+max_new_short: 24
+seed: 0
+data_dir: data/programs
+run_dir: runs
+arm: direct
+n_train: 40000
+n_val: 1000
+n_test: 3000
+train:
+  lr: 0.0002
+  batch_size: 32
+  grad_accum: 1
+  epochs: 2
+  warmup_ratio: 0.03
+  max_steps: null
+  checkpoint_minutes: 15.0

@@ -1,5 +1,22 @@
-> **The repo's purpose changed on 2026-12-20** to the latent world model study in [README.md](README.md). Everything below is
-> the record of the earlier Lolapop-EQ work, whose open experiments (`fold_m256_kl`) are paused, not finished.
+# Latent world model study: status on 2026-12-20
+
+Paused after A0 at the owner's request. Results are in [reports/jepa_interp/](reports/jepa_interp/), the reasons for every
+departure from the plan in [docs/DEVIATIONS.md](docs/DEVIATIONS.md).
+
+| Step | State |
+|---|---|
+| G0 data | **pass**: 2,000 of 2,000 re-run programs agree, no program in two splits |
+| G2 decodability | **pass** with T2 slots at layer 12 (100%); T1 pooled gets 94.5%, 26% on answers not seen in training |
+| A0 direct, seed 0 | done: D1 70.6%, D2 53.8%, D3 36.1%, D4 27.4% exact match on test |
+| A1 chain of thought | **not started; next.** Needs at least 70% on D3 for G1, since A0 + 15 points is only 51.1% |
+| A2, A0+ | written and smoke-tested, not trained. A2 waits for G1 |
+| A3 | not written; only needed if A2 fails G4 |
+
+There is no result on the thesis yet. `runs/` and `data/` are not in git. The data is seeded: rebuild it and compare with
+`reports/jepa_interp/data_sha256.txt`.
+
+> Everything below is the record of the earlier Lolapop-EQ work, whose open experiments (`fold_m256_kl`) are paused, not
+> finished. The repo's purpose changed on 2026-12-20; see [README.md](README.md).
 
 # Current status — 2026-12-20
 

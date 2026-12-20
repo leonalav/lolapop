@@ -1,0 +1,10 @@
+{
+ "mode": "pool",
+ "layer": 12,
+ "em": 94.46666666666667,
+ "n": 3000,
+ "em_on_answers_not_in_train": 26.020408163265305,
+ "n_not_in_train": 196,
+ "final_loss": 0.01389491081237793,
+ "trainable_parameters": 12921856
+}
