@@ -135,6 +135,9 @@ class FusedTrainer:
         return self.post(h, o, z, w, self.eps, self.scale, p)
 
     def hidden(self, inputs_embeds):
+        B, T = inputs_embeds.shape[:2]
+        if B == T:          # dynamic shapes: torch.compile takes two equal sizes for one dimension and then fails
+            return self.hidden(F.pad(inputs_embeds, (0, 0, 0, 1)))[:, :T]
         positions = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).view(1, 1, -1).expand(3, 1, -1)
         with torch.autocast('cuda', enabled=False):              # dtypes are explicit in the functions above
             h = inputs_embeds.to(torch.bfloat16)

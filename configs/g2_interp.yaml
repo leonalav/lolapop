@@ -1,0 +1,4 @@
+# Gate G2: interpreter on true targets, 1 epoch. Sequences are about 25 tokens.
+defaults: base.yaml
+arm: interpreter
+train: {batch_size: 64, epochs: 1}

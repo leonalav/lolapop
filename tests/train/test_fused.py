@@ -60,3 +60,13 @@ def test_recomputation_reuses_the_dropout_masks(setup):
     other = fused(model, trainer, batch)
     assert results[True][0] == results[False][0] and difference(results[True][1], results[False][1]) < 0.02
     assert difference(results[True][1], other[1]) > 0.05         # dropout is on
+
+
+def test_batch_size_equal_to_width(setup):
+    model, trainer, batch = setup
+    model.eval()
+    embeds = trainer.lm.model.embed_tokens(batch['input_ids'][:, :7])
+    with torch.no_grad():
+        square, wide = trainer.hidden(embeds[:, :6]), trainer.hidden(embeds)
+    assert square.shape == (6, 6, 1024)
+    assert (square - wide[:, :6]).float().norm() / wide[:, :6].float().norm() < 0.05
