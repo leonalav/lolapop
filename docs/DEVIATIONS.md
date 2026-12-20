@@ -22,3 +22,6 @@ Recorded when made, with what was known at the time. Gate thresholds are never c
 8. **The interpreter layer-normalizes its input state.** The JEPA loss ignores scale, so the scale of a prediction is
    arbitrary and would differ from that of the true targets the interpreter is trained on.
 9. **Predictor size** is 16.3M parameters with the PLAN's dimensions (the PRD says about 20M).
+10. **The latent arm and K for G4 and G5 are chosen on val_D3** and then scored once on test_D3 (fixed before any latent
+    run). The PRD says "best of A2/A3", and picking K on the test split is not allowed. "EM doesn't decrease from K=1 to
+    K=8" is read strictly: at K = 1, 2, 4, 8 no score may be more than 1.5 points below an earlier one.
