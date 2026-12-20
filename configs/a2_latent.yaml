@@ -1,0 +1,4 @@
+# JEPA predictor trained on the final answer only. k ~ Uniform{1..8} per batch.
+defaults: base.yaml
+arm: latent
+train: {lr: 3.0e-4, batch_size: 64, epochs: 3}

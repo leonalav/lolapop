@@ -16,6 +16,7 @@ class TrainConfig:
     grad_accum: int = 1
     epochs: int = 1
     warmup_ratio: float = 0.03
+    lr_interpreter: float = 2e-4            # latent arms: stage B, the interpreter
     max_steps: int | None = None            # smoke runs stop here
     checkpoint_minutes: float = 15.0
 
