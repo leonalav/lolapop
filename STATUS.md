@@ -1,3 +1,6 @@
+> **The repo's purpose changed on 2026-12-20** to the latent world model study in [README.md](README.md). Everything below is
+> the record of the earlier Lolapop-EQ work, whose open experiments (`fold_m256_kl`) are paused, not finished.
+
 # Current status — 2026-12-20
 
 ## Donor switch to Qwen3.5-0.8B (branch `qwen35-donor`, in progress)

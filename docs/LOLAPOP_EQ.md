@@ -15,9 +15,9 @@ SmolLM2 embedding (49,152 x 576, tied)
 
 Softmax attention is replaced by a gated delta rule (O(1) state, no RoPE), and FFN inputs
 can be integer IF spikes. The model specification is
-[`src/models/equilibrium.py`](src/models/equilibrium.py). Current measurements and gate
-status are in [STATUS.md](STATUS.md). The previous 46.1M GLA/TinyStories model is in
-[`legacy/`](legacy/) and at tag `v0-gla-tinystories`.
+[`src/models/equilibrium.py`](../src/models/equilibrium.py). Current measurements and gate
+status are in [STATUS.md](../STATUS.md). The previous 46.1M GLA/TinyStories model is in
+[`legacy/`](../legacy/) and at tag `v0-gla-tinystories`.
 
 ## One entry point: the CLI pipeline
 
@@ -42,9 +42,9 @@ bash scripts/run_l40s.sh
 | Audit G4–G9, export | `scripts/audit_eq.py` | `reports/eq/audit.json`, `checkpoints/export/` |
 
 On CUDA the trainer uses compiled fused blocks and CUDA-graphed no-grad iterations
-([`src/models/fused.py`](src/models/fused.py)). Stage 2 measures 46.5k tokens/s on an L40S.
+([`src/models/fused.py`](../src/models/fused.py)). Stage 2 measures 46.5k tokens/s on an L40S.
 
-Every stage runs through the single trainer, [`src/training/distill.py`](src/training/distill.py).
+Every stage runs through the single trainer, [`src/training/distill.py`](../src/training/distill.py).
 It checkpoints every 15 minutes and at the end of each stage, and `--resume auto`
 continues an interrupted stage exactly. Metrics go to JSONL files in `<output_dir>/logs/`:
 tokens/s, MFU, each loss term, the residual trace, n_solve, spike rates and GPU memory.
@@ -104,5 +104,5 @@ python -m pytest legacy/src/tests -q     # frozen legacy suite
 
 ## License
 
-Apache-2.0 ([LICENSE](LICENSE)). Converted weights are a derivative of SmolLM2; see
-[NOTICE](NOTICE). FineWeb-Edu is ODC-By 1.0. Packed `.bin` data is never committed.
+Apache-2.0 ([LICENSE](../LICENSE)). Converted weights are a derivative of SmolLM2; see
+[NOTICE](../NOTICE). FineWeb-Edu is ODC-By 1.0. Packed `.bin` data is never committed.
