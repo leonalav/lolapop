@@ -12,12 +12,14 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from ..config import Config, load_config
 from ..data.build import read_split
 from ..data.format import cot_target, direct_prompt, direct_target
 from ..models.backbone import add_lora, count_trainable, load_backbone
 from .common import EpochBatches, fit, start_run
+from .fused import FusedTrainer, supports
 
 
 def encode(tokenizer, examples, arm: str) -> list[tuple[list[int], list[int]]]:
@@ -41,12 +43,21 @@ def collate(rows, pad: int) -> dict:
     return {'input_ids': ids, 'attention_mask': mask, 'labels': labels}
 
 
+def chunked_cross_entropy(head, hidden, labels, chunk: int = 1024) -> torch.Tensor:
+    """Mean cross-entropy of ``head(hidden)``, recomputing each chunk's logits in the backward pass: A1 has about
+    7,000 targets per batch, whose fp32 logits over the 248K vocabulary would take 7 GB."""
+    def part(h, y):
+        return F.cross_entropy(head(h).float(), y, reduction='sum')
+    total = sum(checkpoint(part, h, y, use_reentrant=False) for h, y in zip(hidden.split(chunk), labels.split(chunk)))
+    return total / len(labels)
+
+
 def target_loss(causal_lm, labels, **inputs) -> torch.Tensor:
     """Next-token loss with logits computed only where there is a label."""
     hidden = causal_lm.model(use_cache=False, **inputs).last_hidden_state[:, :-1]
     labels = labels[:, 1:]
     keep = labels != -100
-    return F.cross_entropy(causal_lm.lm_head(hidden[keep]).float(), labels[keep])
+    return chunked_cross_entropy(causal_lm.lm_head, hidden[keep], labels[keep])
 
 
 def train(config: Config, examples, out: Path) -> list[float]:
@@ -62,11 +73,15 @@ def train(config: Config, examples, out: Path) -> list[float]:
     rows = encode(tokenizer, examples, config.arm)
     batches = EpochBatches([len(p) + len(t) for p, t in rows], config.train.batch_size, config.seed, config.train.epochs)
     causal_lm = model.get_base_model()
+    fused = FusedTrainer(causal_lm) if supports(causal_lm) else None         # same loss, about twice as fast
 
     def loss_fn(_, indices):
         batch = collate([rows[i] for i in indices], tokenizer.pad_token_id)
         used = int(batch['attention_mask'].sum())
-        return target_loss(causal_lm, **{k: v.cuda(non_blocking=True) for k, v in batch.items()}), used
+        batch = {k: v.cuda(non_blocking=True) for k, v in batch.items()}
+        if fused:
+            return fused.loss(causal_lm.model.embed_tokens(batch['input_ids']), batch['labels']), used
+        return target_loss(causal_lm, **batch), used
 
     losses = fit(config, out, {'lora': model}, batches, loss_fn)
     model.save_pretrained(out / 'adapter')

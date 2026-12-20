@@ -1,10 +1,12 @@
 from dataclasses import replace
 
 import pytest
+import torch
+import torch.nn.functional as F
 
 from jepa_interp.data.build import read_split
 from jepa_interp.train.common import EpochBatches
-from jepa_interp.train.sft import collate, encode, train
+from jepa_interp.train.sft import chunked_cross_entropy, collate, encode, train
 
 
 @pytest.mark.parametrize('arm', ['direct', 'cot'])
@@ -21,6 +23,14 @@ def test_batches_cover_each_epoch_once():
     batches = EpochBatches(list(range(103)), 10, 0, 2)
     for epoch in range(2):
         assert sorted(i for s in range(11) for i in batches(epoch * 11 + s)) == list(range(103))
+
+
+def test_chunked_loss_matches_plain():
+    torch.manual_seed(0)
+    head, hidden, labels = torch.nn.Linear(8, 50), torch.randn(37, 8, requires_grad=True), torch.randint(0, 50, (37,))
+    plain, chunked = F.cross_entropy(head(hidden), labels), chunked_cross_entropy(head, hidden, labels, chunk=10)
+    assert torch.allclose(plain, chunked)
+    assert torch.allclose(*(torch.autograd.grad(loss, hidden)[0] for loss in (plain, chunked)), atol=1e-6)
 
 
 def test_auto_rank_is_refused(built, tmp_path):

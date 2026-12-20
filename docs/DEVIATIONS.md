@@ -12,3 +12,7 @@ Recorded when made, with what was known at the time. Gate thresholds are never c
 4. **Layout.** The package is `src/jepa_interp/` in the existing Lolapop repo, next to the Lolapop-EQ modules, and the
    data is in `data/programs/`.
 5. **Loop variables appear in traces** with the first statement executed after the loop header sets them.
+6. **Training time is above the plan.** The plan assumed 45 TFLOPS. Plain Transformers + PEFT trained A1 at 2,330 tokens/s
+   on this L4 because most GPU time went to small elementwise kernels limited by memory bandwidth. `train/fused.py` runs
+   the same computation (tested against it, checkpointing on) at 4,560 tokens/s. Two epochs are still about 1.8 h for A0
+   and 3.6 h for A1, against 0.7 h and 1.4 h planned.
